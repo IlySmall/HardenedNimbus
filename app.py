@@ -48,7 +48,7 @@ import uuid
 import zipfile
 import mimetypes
 import threading
-from datetime import datetime
+from datetime import datetime, UTC
 
 from flask import Flask, request, jsonify, render_template, Response, send_file
 from werkzeug.utils import secure_filename
@@ -378,7 +378,7 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
             "chunk_count": len(chunks_meta),
             "chunks": chunks_meta,
             "captured_date": captured_date,
-            "uploaded_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+            "uploaded_at": datetime.now(UTC).isoformat(timespec="seconds") + "Z",
             "source": source,  # which tab this was uploaded from: gallery / folders / all
         }
         add_file_record(record)
