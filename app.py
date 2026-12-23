@@ -19,8 +19,8 @@ Responsibilities:
      for deletion).
   5. Extract EXIF "DateTimeOriginal" from images via Pillow and store it
      as the file's "Captured Date".
-  6. Persist all of this metadata — files AND folders — in database.json
-     (a tiny flat-file DB), so a chunked file can always be found and
+  6. Persist all of this metadata — files AND folders — in nimbus.db
+     (a tiny SQLite file DB), so a chunked file can always be found and
      reassembled, and folders can exist even before/after they hold files.
   7. Support deleting a file: removes every chunk's message from Discord
      AND removes its DB entry. Also supports bulk delete.
@@ -34,21 +34,27 @@ Responsibilities:
      empty folder still exists and still nests properly under its
      parent), not just something inferred from file paths.
 
-Nothing here talks to a real database — database.json is intentionally
-simple so the whole project stays copy-pasteable and inspectable.
+Everything here talks to a real database but it is intentionally
+simple so the whole project stays fairly inspectable.
 """
 
 import os
 import io
 import re
-import json
 import math
 import time
 import uuid
 import zipfile
 import mimetypes
 import threading
+import sqlite3
+import random
+from urllib.parse import urlparse, parse_qs
 from datetime import datetime, UTC
+import logging
+from logging.handlers import RotatingFileHandler
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
 
 from flask import Flask, request, jsonify, render_template, Response, send_file
 from werkzeug.utils import secure_filename
@@ -60,14 +66,72 @@ try:
 except ImportError:  # Pillow is required, but fail soft so the server still boots
     Image = None
     TAGS = {}
-
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-
+from dotenv import load_dotenv
+load_dotenv()
 APP_ROOT = os.path.dirname(os.path.abspath(__file__))
-DATABASE_PATH = os.path.join(APP_ROOT, "database.json")
+NIMBUS_DATABASE_PATH = os.getenv("NIMBUS_DATABASE_PATH") or os.path.join(APP_ROOT, "nimbus.db")
 TEMP_STORAGE = os.path.join(APP_ROOT, "temp_storage")
+LOG_DIR = os.path.join(APP_ROOT, "logs")
+LOG_LEVEL = os.getenv("NIMBUS_LOG_LEVEL", "INFO").upper()
+LOG_SIZE = int(os.getenv("NIMBUS_LOG_SIZE_MB", "10"))
+LOG_BACKUPS = int(os.getenv("NIMBUS_LOG_BACKUPS", "5"))
+
+os.makedirs(LOG_DIR, exist_ok=True)
+def init_logging():
+    logger = logging.getLogger("HardenedNimbus")
+    logger.setLevel(LOG_LEVEL)
+    logger.propagate = False
+
+    if logger.handlers:
+        return logger
+
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"
+    )
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+
+    file_handler = RotatingFileHandler(
+        os.path.join(LOG_DIR, "nimbus.log"),
+        maxBytes=LOG_SIZE * 1024 * 1024,
+        backupCount=LOG_BACKUPS,
+        encoding="utf-8"
+    )
+    file_handler.setFormatter(formatter)
+
+    logger.addHandler(console_handler)
+    logger.addHandler(file_handler)
+
+    return logger
+
+
+logger = init_logging()
+
+def init_encryption():
+    key_hex = os.getenv("NIMBUS_ENCRYPTION_KEY")
+
+    if not key_hex:
+        raise RuntimeError("Encryption key is missing")
+
+    try:
+        key = bytes.fromhex(key_hex)
+    except ValueError:
+        raise RuntimeError("Invalid encryption key format") from None
+
+    if len(key) != 32:
+        raise RuntimeError("Encryption key must be 256 bits")
+
+    logger.info("AES-256-GCM encryption initialized")
+
+    return AESGCM(key)
+
+
+aesgcm = init_encryption()
 
 # Paste your Discord Webhook URL here, or set the DISCORD_WEBHOOK_URL env var.
 # Example: https://discord.com/api/webhooks/1234567890/AbCdEfGhIjK...
@@ -79,15 +143,11 @@ DISCORD_WEBHOOK_URL = os.environ.get(
 # Discord's free-tier attachment cap for a normal webhook post is 10 MB.
 # We split at a slightly smaller size to leave headroom for multipart
 # overhead, so we never accidentally trip the hard limit.
-CHUNK_SIZE = int(9.99 * 1_000_000)  # 9.99 MB per chunk (decimal MB), safely under Discord's 10 MB cap
+CHUNK_SIZE = int(9.8 * 1_000_000)  # 9.8 MB per chunk (decimal MB), VERY safely under Discord's 10 MB cap, leaving some extra for encryption overhead
 
 os.makedirs(TEMP_STORAGE, exist_ok=True)
 
 app = Flask(__name__)
-
-# A simple lock so concurrent uploads don't corrupt database.json when
-# several requests read-modify-write it at nearly the same time.
-_db_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # In-memory live upload progress
@@ -113,77 +173,102 @@ def _purge_old_progress():
 
 
 # ---------------------------------------------------------------------------
-# Flat-file "database" helpers
+# sqlite database helpers
 # ---------------------------------------------------------------------------
 # database.json shape: {"files": [ ...file records... ], "folders": [ "path", ... ]}
 
-def load_db():
-    """Return the full {"files": [...], "folders": [...]} dict, creating
-    or migrating the file on disk as needed."""
-    if not os.path.exists(DATABASE_PATH):
-        default = {"files": [], "folders": []}
-        with open(DATABASE_PATH, "w") as f:
-            json.dump(default, f)
-        return default
+def init_db():
+    db = load_db_sql()
+    cur = db.cursor()
+    cur.execute("PRAGMA journal_mode = WAL")
+    cur.execute("""CREATE TABLE IF NOT EXISTS files(
+    id TEXT PRIMARY KEY NOT NULL,
+    filename TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    folder_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    chunk_count INTEGER NOT NULL,
+    captured_date TEXT,
+    uploaded_at TEXT NOT NULL,
+    source TEXT NOT NULL,
+    encryption_version INTEGER NOT NULL DEFAULT 0
+    )""")
+    cur.execute("CREATE TABLE IF NOT EXISTS folders(path TEXT PRIMARY KEY NOT NULL)")
+    cur.execute("""CREATE TABLE IF NOT EXISTS chunks(
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    cdn_url TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    PRIMARY KEY (file_id, chunk_index)
+    )""")
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS idx_chunks_message_id
+        ON chunks(message_id)
+    """)
+    db.commit()
+    db.close()
 
-    with open(DATABASE_PATH, "r") as f:
-        try:
-            data = json.load(f)
-        except json.JSONDecodeError:
-            data = {}
-
-    if isinstance(data, list):  # migrate from the older "just a list" shape
-        data = {"files": data, "folders": []}
-
-    data.setdefault("files", [])
-    data.setdefault("folders", [])
-    return data
-
-
-def save_db(data):
-    with open(DATABASE_PATH, "w") as f:
-        json.dump(data, f, indent=2, default=str)
-
+def load_db_sql():
+    db = sqlite3.connect(NIMBUS_DATABASE_PATH, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
 
 def normalize_path(path):
     return (path or "").replace("\\", "/").strip("/")
 
-
-def register_folder_path(db, path):
-    """Ensure `path` and every one of its ancestor folders exist in the
-    explicit folders list, so nested structure is never lost."""
-    path = normalize_path(path)
-    if not path:
-        return
-    parts = path.split("/")
-    prefix = ""
-    for part in parts:
-        prefix = f"{prefix}/{part}" if prefix else part
-        if prefix not in db["folders"]:
-            db["folders"].append(prefix)
-
-
 def add_file_record(record):
-    with _db_lock:
-        db = load_db()
-        db["files"].append(record)
-        register_folder_path(db, record.get("folder_path", ""))
-        save_db(db)
-
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""INSERT INTO files(
+        id, filename, relative_path, folder_path, size_bytes, chunk_count, captured_date, uploaded_at, source, encryption_version) VALUES(
+        :id, :filename, :relative_path, :folder_path, :size_bytes, :chunk_count, :captured_date, :uploaded_at, :source, :encryption_version)""", record)
+        path = normalize_path(record.get("folder_path", ""))
+        if path:
+            parts = path.split("/")
+            prefix = ""
+            for part in parts:
+                prefix = f"{prefix}/{part}" if prefix else part
+                cur.execute("INSERT OR IGNORE INTO folders(path) VALUES(?)", (prefix,))
+        chunks = record.get("chunks", [])
+        cur.executemany("""INSERT INTO chunks(file_id, chunk_index, message_id, cdn_url, size_bytes) VALUES(:id,:index,:message_id,:cdn_url,:size_bytes)""", ({**chunk,"id": record["id"]} for chunk in chunks))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 def remove_file_record(file_id):
-    with _db_lock:
-        db = load_db()
-        db["files"] = [r for r in db["files"] if r["id"] != file_id]
-        save_db(db)
-
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("DELETE FROM files WHERE id = :id", {"id": file_id})
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 def find_file_record(file_id):
-    for r in load_db()["files"]:
-        if r["id"] == file_id:
-            return r
-    return None
-
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("SELECT * FROM files WHERE id = :id", {"id": file_id})
+        row = cur.fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        record["is_chunked"] = record["chunk_count"] > 1
+        cur.execute("""SELECT chunk_index AS "index", message_id, cdn_url, size_bytes 
+        FROM chunks WHERE file_id = :id ORDER BY chunk_index""", {"id": file_id})
+        record["chunks"] = [dict(row) for row in cur]
+        return record
+    finally:
+        db.close()
 
 def sanitize_folder_segment(segment):
     """Folder names are metadata only (never touch the real filesystem),
@@ -193,34 +278,36 @@ def sanitize_folder_segment(segment):
         return None
     return segment
 
-
 def create_folder(raw_path):
     raw_path = normalize_path(raw_path)
     segments = [sanitize_folder_segment(s) for s in raw_path.split("/")]
     segments = [s for s in segments if s]
     if not segments:
         return None
-    clean_path = "/".join(segments)
-    with _db_lock:
-        db = load_db()
-        already_existed = clean_path in all_folder_paths_from(db)
-        register_folder_path(db, clean_path)
-        save_db(db)
-    return clean_path, already_existed
-
-
-def all_folder_paths_from(db):
-    paths = set(db.get("folders", []))
-    for r in db.get("files", []):
-        fp = normalize_path(r.get("folder_path", ""))
-        while fp:
-            paths.add(fp)
-            fp = "/".join(fp.split("/")[:-1])
-    return paths
-
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        prefix = ""
+        for part in segments:
+            prefix = f"{prefix}/{part}" if prefix else part
+            cur.execute("INSERT OR IGNORE INTO folders(path) VALUES(?)", (prefix,))
+        already_existed = cur.rowcount == 0
+        db.commit()
+        return prefix, already_existed
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 def all_folder_paths():
-    return sorted(all_folder_paths_from(load_db()))
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("SELECT path FROM folders ORDER BY path")
+        return [row["path"] for row in cur]
+    finally:
+        db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +329,54 @@ def extract_captured_date(filepath):
     except Exception:
         return None
     return None
+# ---------------------------------------------------------------------------
+# Discord url helper
+# ---------------------------------------------------------------------------
 
+def is_url_expired(url):
+    parsed = urlparse(url)
+    params = parse_qs(parsed.query)
+    expiry_time = int(params["ex"][0], 16)
+    try:
+        if expiry_time+60 > time.time():
+            return True
+    except (KeyError, ValueError):
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Encryption
+# ---------------------------------------------------------------------------
+
+def encrypt_chunk(data, file_id, chunk_index):
+    nonce = os.urandom(12)
+
+    aad = f"Nimbus:v1:{file_id}:{chunk_index}".encode("utf-8")
+
+    ciphertext = aesgcm.encrypt(nonce, data, aad)
+
+    return nonce + ciphertext
+
+def decrypt_chunk(data, file_id, chunk_index):
+    if len(data) < 28:
+        raise ValueError("Encrypted chunk is too short")
+
+    nonce = data[:12]
+    ciphertext = data[12:]
+
+    aad = f"Nimbus:v1:{file_id}:{chunk_index}".encode("utf-8")
+
+    try:
+        return aesgcm.decrypt(nonce, ciphertext, aad)
+
+    except InvalidTag:
+        logger.error(
+            "Chunk authentication failed | file=%s chunk=%d",
+            file_id,
+            chunk_index
+        )
+        raise
 
 # ---------------------------------------------------------------------------
 # Discord webhook helpers
@@ -307,21 +441,157 @@ def delete_from_discord(message_id):
     resp = requests.delete(url, timeout=30)
     return resp.status_code in (200, 204, 404)
 
+def refresh_cdn_url(message_id):
+    max_retries = DISCORD_MAX_RETRIES
+    url = f"{DISCORD_WEBHOOK_URL}/messages/{message_id}"
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.get(url, timeout=60)
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt >= max_retries:
+                raise
+            wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
+            time.sleep(wait_seconds)
+            continue
+        retryable = resp.status_code == 429 or resp.status_code >= 500
+        if retryable and attempt < max_retries:
+            if resp.status_code == 429:
+                try:
+                    wait_seconds = float(resp.headers.get("Retry-After") or resp.json().get("retry_after", 1.0))+0.1
+                except (ValueError, TypeError, AttributeError):
+                    wait_seconds = 1.5
+            else:
+                wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
+        else:
+            break
+        time.sleep(wait_seconds)
+    resp.raise_for_status()
+    attachments = resp.json().get("attachments", [])
+    if not attachments:
+        raise ValueError(f"No attachment found for message {message_id}")
+    cdn_url = attachments[0]["url"]
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("UPDATE chunks SET cdn_url=:cdn_url WHERE message_id=:message_id",{"cdn_url":cdn_url, "message_id":message_id})
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    return cdn_url
+
+def download_chunk(chunk, file_id, encryption_version):
+    max_retries = DISCORD_MAX_RETRIES
+    url = chunk["cdn_url"]
+    message_id = chunk["message_id"]
+    refreshed = False
+    attempt = 0
+
+    # Proactively refresh expired or nearly expired URLs.
+    if is_url_expired(url):
+        url = refresh_cdn_url(message_id)
+        chunk["cdn_url"] = url
+        refreshed = True
+
+    while True:
+        try:
+            resp = requests.get(url, timeout=60)
+
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt >= max_retries:
+                raise
+
+            wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
+            attempt += 1
+            time.sleep(wait_seconds)
+            continue
+
+        # URL rejected despite appearing valid.
+        if resp.status_code in (403, 404) and not refreshed:
+            url = refresh_cdn_url(message_id)
+            chunk["cdn_url"] = url
+            refreshed = True
+            continue
+
+        # Handle rate limiting and temporary server errors.
+        retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
+
+        if retryable and attempt < max_retries:
+            if resp.status_code == 429:
+                try:
+                    wait_seconds = float(
+                        resp.headers.get("Retry-After")
+                        or resp.json().get("retry_after", 1.0)
+                    ) + 0.25
+                except (ValueError, TypeError, AttributeError):
+                    wait_seconds = 1.5
+            else:
+                wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
+
+            attempt += 1
+            time.sleep(wait_seconds)
+            continue
+
+        resp.raise_for_status()
+
+        data = resp.content
+
+        print("Expected size:", chunk["size_bytes"])
+        print("Received size:", len(data))
+        print("HTTP status:", resp.status_code)
+        print("Content-Type:", resp.headers.get("Content-Type"))
+        print("Content-Length:", resp.headers.get("Content-Length"))
+        print("Content-Encoding:", resp.headers.get("Content-Encoding"))
+        print("Content-Range:", resp.headers.get("Content-Range"))
+        print("CDN hostname:", urlparse(resp.url).hostname)
+        print("First 16 bytes:", data[:16].hex())
+
+        if encryption_version == 1:
+            data = decrypt_chunk(data, file_id, chunk["index"])
+
+        elif encryption_version != 0:
+            raise ValueError(
+                f"Unsupported encryption version: {encryption_version}"
+            )
+
+        if len(data) != chunk["size_bytes"]:
+            if attempt >= max_retries:
+                raise ValueError(
+                    f"Chunk size mismatch for message {message_id}: "
+                    f"expected {chunk['size_bytes']} bytes, "
+                    f"received {len(data)} bytes"
+                )
+
+            print(
+                f"[WARNING] Chunk size mismatch for {message_id}, "
+                f"retrying ({attempt + 1}/{max_retries})"
+            )
+
+            if not refreshed:
+                url = refresh_cdn_url(message_id)
+                chunk["cdn_url"] = url
+                refreshed = True
+
+            time.sleep(min(2 ** attempt, 10))
+            attempt += 1
+            continue
+
+        return data
+
+
 
 def reassemble_file_bytes(record):
     buf = io.BytesIO()
     for chunk in sorted(record["chunks"], key=lambda c: c["index"]):
-        resp = requests.get(chunk["cdn_url"], timeout=60)
-        resp.raise_for_status()
-        buf.write(resp.content)
+        buf.write(download_chunk(chunk, record["id"], record["encryption_version"]))
     return buf.getvalue()
 
 
 def stream_reassembled_file(record):
     for chunk in sorted(record["chunks"], key=lambda c: c["index"]):
-        resp = requests.get(chunk["cdn_url"], stream=True, timeout=60)
-        for piece in resp.iter_content(chunk_size=8192):
-            yield piece
+        yield download_chunk(chunk, record["id"], record["encryption_version"])
 
 
 # ---------------------------------------------------------------------------
@@ -340,17 +610,16 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
 
         with open(temp_path, "rb") as f:
             index = 0
+            file_id = uuid.uuid4().hex
+
             while True:
                 data = f.read(CHUNK_SIZE)
                 if not data:
                     break
                 index += 1
-                chunk_name = (
-                    original_name
-                    if total_chunks == 1
-                    else f"{original_name}.part{index:03d}of{total_chunks:03d}"
-                )
-                message_id, cdn_url = push_bytes_to_discord(data, chunk_name, upload_id=upload_id)
+                chunk_name = f"{uuid.uuid4().hex}.bin"
+                encrypted_data = encrypt_chunk(data, file_id, index)
+                message_id, cdn_url = push_bytes_to_discord(encrypted_data, chunk_name, upload_id=upload_id)
                 chunks_meta.append({
                     "index": index,
                     "message_id": message_id,
@@ -363,13 +632,14 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
                     prog["bytes_uploaded"] = sum(c["size_bytes"] for c in chunks_meta)
 
         if not chunks_meta:  # empty-file edge case
-            message_id, cdn_url = push_bytes_to_discord(b"", original_name, upload_id=upload_id)
+            encrypted_data = encrypt_chunk(b"", file_id, index)
+            message_id, cdn_url = push_bytes_to_discord(encrypted_data, f"{uuid.uuid4().hex}.bin", upload_id=upload_id)
             chunks_meta.append({
-                "index": 1, "message_id": message_id, "cdn_url": cdn_url, "size_bytes": 0
+                "index": 1, "message_id": message_id, "cdn_url": cdn_url, "size_bytes": 28
             })
 
         record = {
-            "id": uuid.uuid4().hex,
+            "id": file_id,
             "filename": original_name,
             "relative_path": relative_path,
             "folder_path": folder_path,
@@ -380,6 +650,7 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
             "captured_date": captured_date,
             "uploaded_at": datetime.now(UTC).isoformat(timespec="seconds") + "Z",
             "source": source,  # which tab this was uploaded from: gallery / folders / all
+            "encryption_version": 1,
         }
         add_file_record(record)
 
@@ -425,9 +696,18 @@ def index():
 
 @app.route("/api/files", methods=["GET"])
 def list_files():
-    records = load_db()["files"]
-    records.sort(key=lambda r: r.get("uploaded_at", ""), reverse=True)
-    return jsonify(records)
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("SELECT * FROM files ORDER BY uploaded_at DESC")
+        results = []
+        for row in cur:
+            row = dict(row)
+            row["is_chunked"] = row["chunk_count"] > 1
+            results.append(row)
+        return jsonify(results)
+    finally:
+        db.close()
 
 
 @app.route("/api/upload", methods=["POST"])
@@ -606,8 +886,7 @@ def preview_file(file_id):
                 break
             if chunk_end < pos or chunk_start > start + length - 1:
                 continue
-            resp = requests.get(c["cdn_url"], timeout=60)
-            data = resp.content
+            data = download_chunk(c, record["id"], record["encryption_version"])
             local_start = max(0, pos - chunk_start)
             local_end = min(len(data), local_start + remaining)
             piece = data[local_start:local_end]
@@ -696,29 +975,42 @@ def delete_folder_route():
     if not raw_path:
         return jsonify({"error": "Folder path is required"}), 400
 
-    prefix = raw_path + "/"
-    db = load_db()
-    target_files = [
-        r for r in db["files"]
-        if (r.get("folder_path") or "") == raw_path or (r.get("folder_path") or "").startswith(prefix)
-    ]
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""SELECT id FROM files
+        WHERE folder_path = :path
+        OR instr(folder_path, :prefix) = 1
+        """, {"path": raw_path, "prefix": raw_path + "/"})
+        target_files = [row["id"] for row in cur.fetchall()]
+    finally:
+        db.close()
 
     deleted_ids, failed_ids = [], []
-    for r in target_files:
+    for file_id in target_files:
+        r = find_file_record(file_id)
+        if r is None:
+            continue
         ok = all(delete_from_discord(c["message_id"]) for c in r.get("chunks", []))
         if ok:
             deleted_ids.append(r["id"])
         else:
             failed_ids.append(r["id"])
 
-    with _db_lock:
-        db = load_db()
-        db["files"] = [r for r in db["files"] if r["id"] not in deleted_ids]
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.executemany("""DELETE FROM files WHERE id=:id""", ({"id": file_id} for file_id in deleted_ids))
         if not failed_ids:
-            # Everything inside is gone — forget the folder (and any nested
-            # subfolder paths) too, rather than leaving an empty husk behind.
-            db["folders"] = [p for p in db["folders"] if p != raw_path and not p.startswith(prefix)]
-        save_db(db)
+            cur.execute("""DELETE FROM folders
+            WHERE path = :path
+            OR instr(path, :prefix) = 1""", {"path": raw_path, "prefix": raw_path + "/"})
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
     return jsonify({
         "path": raw_path,
@@ -729,4 +1021,5 @@ def delete_folder_route():
 
 
 if __name__ == "__main__":
+    init_db()
     app.run(debug=True, port=5000, threaded=True)

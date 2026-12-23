@@ -970,10 +970,10 @@ function isPreviewable(record) {
   return isImage(record.filename) || isVideo(record.filename);
 }
 function isSingleChunk(record) {
-  return record.chunks && record.chunks.length === 1;
+  return record.chunk_count === 1;
 }
 function previewUrlFor(record) {
-  return isSingleChunk(record) ? record.chunks[0].cdn_url : `/api/files/${record.id}/preview`;
+  return `/api/files/${record.id}/preview`;
 }
 
 function fileIconFor(filename) {
@@ -1424,13 +1424,13 @@ function buildFileCard(record, siblingList) {
 
   if (isImage(record.filename) && isSingleChunk(record)) {
     const img = document.createElement('img');
-    img.src = record.chunks[0].cdn_url;
+    img.src = previewUrlFor(record);
     img.loading = 'lazy';
     img.alt = record.filename;
     thumb.appendChild(img);
   } else if (isVideo(record.filename) && isSingleChunk(record)) {
     const video = document.createElement('video');
-    video.src = record.chunks[0].cdn_url;
+    video.src = previewUrlFor(record);
     video.muted = true;
     video.preload = 'metadata';
     thumb.appendChild(video);
