@@ -49,6 +49,7 @@ import mimetypes
 import threading
 import sqlite3
 import random
+from collections import OrderedDict
 from urllib.parse import urlparse, parse_qs
 from datetime import datetime, UTC
 import logging
@@ -78,6 +79,27 @@ LOG_DIR = os.path.join(APP_ROOT, "logs")
 LOG_LEVEL = os.getenv("NIMBUS_LOG_LEVEL", "INFO").upper()
 LOG_SIZE = int(os.getenv("NIMBUS_LOG_SIZE_MB", "10"))
 LOG_BACKUPS = int(os.getenv("NIMBUS_LOG_BACKUPS", "5"))
+CACHE_MAX_BYTES = int(os.getenv("NIMBUS_CACHE_SIZE_MB", "256")) * 1024 * 1024
+THUMBNAIL_SIZE = int(os.getenv("NIMBUS_THUMBNAIL_SIZE", "320"))
+THUMBNAIL_QUALITY = int(os.getenv("NIMBUS_THUMBNAIL_QUALITY", "80"))
+
+THUMBNAIL_DIR = os.path.join(
+    APP_ROOT,
+    os.getenv("NIMBUS_THUMBNAIL_DIR", "thumbnails")
+)
+
+os.makedirs(THUMBNAIL_DIR, exist_ok=True)
+
+_chunk_cache = OrderedDict()
+_cache_lock = threading.Lock()
+_cache_size = 0
+_rate_lock = threading.Lock()
+
+_rate_limits = {
+    "global": 0.0,
+    "webhook": 0.0,
+    "cdn": 0.0
+}
 
 os.makedirs(LOG_DIR, exist_ok=True)
 def init_logging():
@@ -379,6 +401,32 @@ def decrypt_chunk(data, file_id, chunk_index):
         raise
 
 # ---------------------------------------------------------------------------
+# Caching
+# ---------------------------------------------------------------------------
+
+def cache_get(key):
+    with _cache_lock:
+        if key not in _chunk_cache:
+            return None
+
+        _chunk_cache.move_to_end(key)
+        return _chunk_cache[key]
+
+def cache_put(key, data):
+    global _cache_size
+    if len(data)>CACHE_MAX_BYTES:
+        logger.info("Chunk larger than cache capacity - skipping")
+        return
+    with _cache_lock:
+        if key in _chunk_cache:
+            _chunk_cache[key] = 0
+            _cache_size = len(_chunk_cache)
+        _chunk_cache[key] = data
+        while _cache_size + len(data) > CACHE_MAX_BYTES:
+            old_key, old_data = _chunk_cache.popitem(last=False)
+            _cache_size -= len(old_data)
+
+# ---------------------------------------------------------------------------
 # Discord webhook helpers
 # ---------------------------------------------------------------------------
 
@@ -389,6 +437,55 @@ def decrypt_chunk(data, file_id, chunk_index):
 # whole upload, we back off and retry automatically before giving up.
 DISCORD_MAX_RETRIES = 6
 
+def set_rate_limit(scope, seconds):
+    with _rate_lock:
+        _rate_limits[scope] = max(
+            _rate_limits[scope],
+            time.monotonic() + seconds
+        )
+
+def wait_for_rate_limit(scope):
+    while True:
+        with _rate_lock:
+            deadline = max(_rate_limits["global"], _rate_limits[scope])
+            remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(remaining)
+
+def handle_rate_limit(resp, scope):
+    if resp.status_code == 429:
+        try:
+            wait_seconds = float(
+                resp.headers.get("Retry-After")
+                or resp.json().get("retry_after", 1.0)
+            ) + 0.25
+        except (ValueError, TypeError, AttributeError):
+            wait_seconds = 1.5
+        if resp.headers.get("X-RateLimit-Global") == "true":
+            scope = "global"
+        set_rate_limit(scope, wait_seconds)
+        logger.warning(
+            "Rate limited | scope=%s cooldown=%.2fs",
+            scope, wait_seconds
+        )
+        return True
+    elif resp.headers.get("X-RateLimit-Remaining") == "0":
+        try:
+            wait_seconds = float(
+                resp.headers.get("X-RateLimit-Reset-After", 1.0)
+            ) + 0.1
+        except (ValueError, TypeError):
+            wait_seconds = 1.5
+        set_rate_limit(scope, wait_seconds)
+        logger.debug(
+            "Rate limit bucket exhausted | scope=%s cooldown=%.2fs",
+            scope, wait_seconds
+        )
+    return False
+
+
+
 def push_bytes_to_discord(data_bytes, filename, upload_id=None, max_retries=DISCORD_MAX_RETRIES):
     url = f"{DISCORD_WEBHOOK_URL}?wait=true"
     attempt = 0
@@ -397,8 +494,12 @@ def push_bytes_to_discord(data_bytes, filename, upload_id=None, max_retries=DISC
         # A fresh BytesIO each attempt — the previous one may have been
         # partially/fully consumed by the last (failed) request.
         files = {"file": (filename, io.BytesIO(data_bytes))}
+        wait_for_rate_limit("webhook")
         resp = requests.post(url, files=files, timeout=60)
-
+        if handle_rate_limit(resp, "webhook"):
+            if attempt >= max_retries:
+                resp.raise_for_status()
+            continue
         if resp.status_code in (200, 201):
             if upload_id:
                 with _progress_lock:
@@ -410,7 +511,7 @@ def push_bytes_to_discord(data_bytes, filename, upload_id=None, max_retries=DISC
             cdn_url = attachments[0]["url"] if attachments else None
             return message_id, cdn_url
 
-        retryable = resp.status_code == 429 or resp.status_code >= 500
+        retryable = 500 <= resp.status_code < 600
         if retryable and attempt < max_retries:
             if resp.status_code == 429:
                 try:
@@ -437,31 +538,69 @@ def push_bytes_to_discord(data_bytes, filename, upload_id=None, max_retries=DISC
 
 
 def delete_from_discord(message_id):
+    max_retries = DISCORD_MAX_RETRIES
     url = f"{DISCORD_WEBHOOK_URL}/messages/{message_id}"
-    resp = requests.delete(url, timeout=30)
-    return resp.status_code in (200, 204, 404)
+    for attempt in range(max_retries + 1):
+        try:
+            wait_for_rate_limit("webhook")
+            resp = requests.delete(url, timeout=30)
+            if handle_rate_limit(resp, "webhook"):
+                if attempt >= max_retries:
+                    logger.error(
+                        "Deletion retries exhausted | message=%s",
+                        message_id
+                    )
+                    return False
+                continue
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt >= max_retries:
+                logger.error(
+                    "Deletion retries exhausted | message=%s",
+                    message_id
+                )
+                return False
+            wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
+            time.sleep(wait_seconds)
+            continue
+        if resp.status_code in (200, 204):
+            return True
+
+        if resp.status_code == 404:
+            try:
+                return resp.json().get("code") == 10008
+            except (ValueError, AttributeError):
+                return False
+        retryable = 500 <= resp.status_code < 600
+        if retryable and attempt < max_retries:
+            wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
+        else:
+            logger.error(
+                "Deletion failed | message=%s status=%d",
+                message_id, resp.status_code
+            )
+            return False
+        time.sleep(wait_seconds)
 
 def refresh_cdn_url(message_id):
     max_retries = DISCORD_MAX_RETRIES
     url = f"{DISCORD_WEBHOOK_URL}/messages/{message_id}"
     for attempt in range(max_retries + 1):
         try:
+            wait_for_rate_limit("webhook")
             resp = requests.get(url, timeout=60)
+            if handle_rate_limit(resp, "webhook"):
+                if attempt >= max_retries:
+                    resp.raise_for_status()
+                continue
         except (requests.ConnectionError, requests.Timeout):
             if attempt >= max_retries:
                 raise
             wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
             time.sleep(wait_seconds)
             continue
-        retryable = resp.status_code == 429 or resp.status_code >= 500
+        retryable = 500 <= resp.status_code < 600
         if retryable and attempt < max_retries:
-            if resp.status_code == 429:
-                try:
-                    wait_seconds = float(resp.headers.get("Retry-After") or resp.json().get("retry_after", 1.0))+0.1
-                except (ValueError, TypeError, AttributeError):
-                    wait_seconds = 1.5
-            else:
-                wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
+            wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
         else:
             break
         time.sleep(wait_seconds)
@@ -483,6 +622,15 @@ def refresh_cdn_url(message_id):
     return cdn_url
 
 def download_chunk(chunk, file_id, encryption_version):
+    key = (file_id, chunk["index"], chunk["message_id"], encryption_version)
+
+    cached = cache_get(key)
+
+    if cached is not None:
+        logger.debug("Cache hit: %s", key)
+        return cached
+
+    logger.debug("Cache miss: %s", key)
     max_retries = DISCORD_MAX_RETRIES
     url = chunk["cdn_url"]
     message_id = chunk["message_id"]
@@ -497,7 +645,13 @@ def download_chunk(chunk, file_id, encryption_version):
 
     while True:
         try:
+            wait_for_rate_limit("cdn")
             resp = requests.get(url, timeout=60)
+            if handle_rate_limit(resp, "cdn"):
+                if attempt >= max_retries:
+                    resp.raise_for_status()
+                attempt += 1
+                continue
 
         except (requests.ConnectionError, requests.Timeout):
             if attempt >= max_retries:
@@ -515,21 +669,9 @@ def download_chunk(chunk, file_id, encryption_version):
             refreshed = True
             continue
 
-        # Handle rate limiting and temporary server errors.
-        retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
-
-        if retryable and attempt < max_retries:
-            if resp.status_code == 429:
-                try:
-                    wait_seconds = float(
-                        resp.headers.get("Retry-After")
-                        or resp.json().get("retry_after", 1.0)
-                    ) + 0.25
-                except (ValueError, TypeError, AttributeError):
-                    wait_seconds = 1.5
-            else:
-                wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
-
+        # Handle temporary server errors.
+        if 500 <= resp.status_code < 600 and attempt < max_retries:
+            wait_seconds = min(2 ** attempt, 10) + random.uniform(0, 0.5)
             attempt += 1
             time.sleep(wait_seconds)
             continue
@@ -577,7 +719,7 @@ def download_chunk(chunk, file_id, encryption_version):
             time.sleep(min(2 ** attempt, 10))
             attempt += 1
             continue
-
+        cache_put(key, data)
         return data
 
 
