@@ -62,7 +62,7 @@ from werkzeug.utils import secure_filename
 import requests
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageOps
     from PIL.ExifTags import TAGS
 except ImportError:  # Pillow is required, but fail soft so the server still boots
     Image = None
@@ -195,10 +195,79 @@ def _purge_old_progress():
 
 
 # ---------------------------------------------------------------------------
+# Thumbnails
+# ---------------------------------------------------------------------------
+def generate_image_thumbnail(filepath):
+    with Image.open(filepath) as img:
+        img = ImageOps.exif_transpose(img)
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA")
+        img.thumbnail(
+            (THUMBNAIL_SIZE, THUMBNAIL_SIZE),
+            Image.Resampling.LANCZOS
+        )
+        buf = io.BytesIO()
+        img.save(
+            buf,
+            format="WEBP",
+            quality=THUMBNAIL_QUALITY,
+            method=4
+        )
+    return buf.getvalue()
+
+def save_thumbnail(file_id, thumbnail_data):
+    path = os.path.join(THUMBNAIL_DIR, f"{file_id}.bin")
+    temp_path = f"{path}.{uuid.uuid4().hex}.tmp"
+    try:
+        encrypted = encrypt_chunk(thumbnail_data, file_id, 0)
+        with open(temp_path, "wb") as f:
+            f.write(encrypted)
+        os.replace(temp_path, path)
+        logger.debug(
+            "Thumbnail saved | file=%s size=%d",
+            file_id, len(encrypted)
+        )
+    finally:
+        try:
+            os.remove(temp_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning(
+                "Thumbnail cleanup failed | file=%s error=%s",
+                file_id, type(exc).__name__
+            )
+
+def load_thumbnail(file_id):
+    path = os.path.join(THUMBNAIL_DIR, f"{file_id}.bin")
+    try:
+        with open(path, "rb") as f:
+            return decrypt_chunk(f.read(), file_id, 0)
+    except (InvalidTag,ValueError,OSError) as exc:
+        if not isinstance(exc, FileNotFoundError):
+            logger.warning(
+                "Thumbnail load failed | file=%s error=%s",
+                file_id, type(exc).__name__
+            )
+        return None
+
+def delete_thumbnail(file_id):
+    path = os.path.join(THUMBNAIL_DIR, f"{file_id}.bin")
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning(
+            "Thumbnail delete failed | file=%s error=%s",
+            file_id, type(exc).__name__
+        )
+
+def generate_video_thumbnail():
+    pass
+# ---------------------------------------------------------------------------
 # sqlite database helpers
 # ---------------------------------------------------------------------------
-# database.json shape: {"files": [ ...file records... ], "folders": [ "path", ... ]}
-
 def init_db():
     db = load_db_sql()
     cur = db.cursor()
@@ -269,6 +338,7 @@ def remove_file_record(file_id):
         cur = db.cursor()
         cur.execute("DELETE FROM files WHERE id = :id", {"id": file_id})
         db.commit()
+        delete_thumbnail(file_id)
     except Exception:
         db.rollback()
         raise
@@ -740,7 +810,7 @@ def stream_reassembled_file(record):
 # Background upload job — this is what makes progress "live"
 # ---------------------------------------------------------------------------
 
-def _process_upload_job(upload_id, temp_path, original_name, relative_path, folder_path, source):
+def _process_upload_job(upload_id, temp_path, original_name, relative_path, folder_path, source, thumbnail_data=None):
     """Runs in a background thread. Splits the file into chunks, uploads
     each one to Discord, and keeps UPLOAD_PROGRESS[upload_id] current the
     whole way through so the frontend can poll live status + an ETA."""
@@ -795,6 +865,25 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
             "encryption_version": 1,
         }
         add_file_record(record)
+
+        mime_type = mimetypes.guess_type(original_name)[0]
+        if mime_type and mime_type.startswith("image/"):
+            try:
+                save_thumbnail(record["id"],generate_image_thumbnail(temp_path))
+            except Exception as exc:
+                logger.warning(
+                    "Thumbnail generation failed | file=%s error=%s",
+                    record["id"], type(exc).__name__
+                )
+        elif mime_type and mime_type.startswith("video/") and thumbnail_data:
+            try:
+                thumbnail = generate_image_thumbnail(io.BytesIO(thumbnail_data))
+                save_thumbnail(record["id"],thumbnail)
+            except Exception as exc:
+                logger.warning(
+                    "Thumbnail generation failed | file=%s error=%s",
+                    record["id"], type(exc).__name__
+                )
 
         with _progress_lock:
             UPLOAD_PROGRESS[upload_id].update({
@@ -869,6 +958,17 @@ def upload_file():
         return jsonify({"error": "No file part in request"}), 400
 
     upload = request.files["file"]
+
+    thumbnail = request.files.get("thumbnail")
+    thumbnail_data = None
+
+    if thumbnail:
+        thumbnail_data = thumbnail.read(1024 * 1024 + 1)
+
+        if len(thumbnail_data) > 1024 * 1024:
+            logger.warning("Uploaded thumbnail exceeds 1 MiB, ignoring")
+            thumbnail_data = None
+
     if upload.filename == "":
         return jsonify({"error": "No file selected"}), 400
 
@@ -1076,6 +1176,46 @@ def bulk_download():
         download_name="nimbus_selected_files.zip",
     )
 
+@app.route("/api/files/<file_id>/thumbnail", methods=["GET"])
+def thumbnail_file(file_id):
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("SELECT id, filename, size_bytes FROM files WHERE id = :id", {"id": file_id})
+        record = cur.fetchone()
+    finally:
+        db.close()
+    if not record:
+        return jsonify({"error": "File not found"}), 404
+    thumbnail = load_thumbnail(file_id)
+    if not thumbnail:
+        extension = os.path.splitext(record["filename"])[1].lower()
+        if extension not in Image.registered_extensions():
+            return jsonify({"error": "Unsupported image format"}), 404
+        if record["size_bytes"] > 100 * 1024 * 1024:
+            return jsonify({"error": "Image too large for thumbnail generation"}), 413
+        try:
+            full_record = find_file_record(file_id)
+            if full_record is None:
+                return jsonify({"error": "File not found"}), 404
+            reassembled_bytes = reassemble_file_bytes(full_record)
+            thumbnail = generate_image_thumbnail(io.BytesIO(reassembled_bytes))
+        except Exception as exc:
+            logger.warning(
+                "Thumbnail generation failed | file=%s error=%s",
+                file_id, type(exc).__name__
+            )
+            return jsonify({"error": "Thumbnail generation failed"}), 500
+        try:
+            save_thumbnail(file_id, thumbnail)
+        except Exception as exc:
+            logger.warning(
+                "Thumbnail save failed | file=%s error=%s",
+                file_id, type(exc).__name__
+            )
+    response = Response(thumbnail, mimetype="image/webp")
+    response.headers["Cache-Control"] = "private, max-age=86400"
+    return response
 
 # ---------------------------------------------------------------------------
 # Routes — API: folders
@@ -1148,6 +1288,8 @@ def delete_folder_route():
             WHERE path = :path
             OR instr(path, :prefix) = 1""", {"path": raw_path, "prefix": raw_path + "/"})
         db.commit()
+        for file_id in deleted_ids:
+            delete_thumbnail(file_id)
     except Exception:
         db.rollback()
         raise

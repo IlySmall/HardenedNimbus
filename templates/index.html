@@ -1422,20 +1422,38 @@ function buildFileCard(record, siblingList) {
   const thumb = document.createElement('div');
   thumb.className = 'card-thumb';
 
-  if (isImage(record.filename) && isSingleChunk(record)) {
+  if (isImage(record.filename)) {
     const img = document.createElement('img');
-    img.src = previewUrlFor(record);
+    img.src = `/api/files/${record.id}/thumbnail`;
     img.loading = 'lazy';
+    img.decoding = 'async';
     img.alt = record.filename;
     thumb.appendChild(img);
-  } else if (isVideo(record.filename) && isSingleChunk(record)) {
-    const video = document.createElement('video');
-    video.src = previewUrlFor(record);
-    video.muted = true;
-    video.preload = 'metadata';
-    thumb.appendChild(video);
-    thumb.innerHTML += '<div class="play-overlay"><i class="fa-solid fa-play"></i></div>';
-  } else if (previewable) {
+} else if (isVideo(record.filename)) {
+    const img = document.createElement('img');
+
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = record.filename;
+
+    img.onerror = () => {
+        img.remove();
+        thumb.classList.add('file-icon');
+        thumb.appendChild(
+            Object.assign(document.createElement('i'), {
+                className: 'fa-solid fa-file-video'
+            })
+        );
+    };
+
+    img.src = `/api/files/${record.id}/thumbnail`;
+    thumb.appendChild(img);
+
+    thumb.insertAdjacentHTML(
+        'beforeend',
+        '<div class="play-overlay"><i class="fa-solid fa-play"></i></div>'
+    );
+} else if (previewable) {
     // Large media split across multiple Discord chunks — generating a real
     // thumbnail would mean fetching megabytes just to show a 130px preview,
     // so we show a placeholder here and reassemble on demand when it's
@@ -1479,6 +1497,101 @@ function buildFileCard(record, siblingList) {
 
   return card;
 }
+/* =============================================================
+   VIDEO THUMBNAIL HANDLER
+   ============================================================= */
+async function generateVideoThumbnail(file, maxSize = 320, quality = 0.8) {
+    const video = document.createElement('video');
+    const canvas = document.createElement('canvas');
+    const url = URL.createObjectURL(file);
+
+    const timeoutMs = 10000;
+    let timeout;
+
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+
+    try {
+        // Load the first available video frame.
+        await new Promise((resolve, reject) => {
+            timeout = setTimeout(() => {
+                reject(new Error('Video thumbnail generation timed out'));
+            }, timeoutMs);
+
+            video.onloadeddata = () => {
+                clearTimeout(timeout);
+                resolve();
+            };
+
+            video.onerror = () => {
+                clearTimeout(timeout);
+                reject(new Error('Unsupported or corrupted video'));
+            };
+
+            video.src = url;
+            video.load();
+        });
+
+        if (!video.videoWidth || !video.videoHeight) {
+            throw new Error('Invalid video dimensions');
+        }
+
+        // Preserve aspect ratio without upscaling.
+        const scale = Math.min(
+            maxSize / video.videoWidth,
+            maxSize / video.videoHeight,
+            1
+        );
+
+        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+
+        const ctx = canvas.getContext('2d', { alpha: false });
+
+        if (!ctx) {
+            throw new Error('Canvas initialization failed');
+        }
+
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+        // Encode the captured frame as WebP.
+        const thumbnail = await new Promise((resolve, reject) => {
+            canvas.toBlob(blob => {
+                if (!blob) {
+                    reject(new Error('Thumbnail encoding failed'));
+                    return;
+                }
+
+                resolve(blob);
+            }, 'image/webp', quality);
+        });
+
+        return thumbnail;
+
+    } catch (error) {
+        console.warn('Video thumbnail generation failed:', error.message);
+        return null;
+
+    } finally {
+        clearTimeout(timeout);
+
+        video.onloadeddata = null;
+        video.onerror = null;
+
+        video.removeAttribute('src');
+        video.load();
+
+        URL.revokeObjectURL(url);
+
+        canvas.width = 0;
+        canvas.height = 0;
+    }
+}
+
 
 /* =============================================================
    SELECTION MODE
@@ -1806,8 +1919,7 @@ function uploadSingleFile(file, source, folderContext) {
 //   Discord upload is still actually happening. The server auto-retries
 //   Discord rate limits (429s) on its own; this only needs to show a
 //   manual "Try again" button if the upload still ultimately fails.
-function performUpload(file, source, folderContext, card) {
-  return new Promise((resolve) => {
+async function performUpload(file, source, folderContext, card) {
     activeUploads++;
     updateUploadingNav();
 
@@ -1816,7 +1928,25 @@ function performUpload(file, source, folderContext, card) {
     formData.append('relative_path', targetRelativePath(file, folderContext));
     formData.append('source', source);
 
-    const xhr = new XMLHttpRequest();
+    if (isVideo(file.name)) {
+        card.status.textContent = 'Generating thumbnail…';
+
+        try {
+            const thumbnail = await generateVideoThumbnail(file);
+
+            if (thumbnail) {
+                formData.append('thumbnail', thumbnail, 'thumbnail.webp');
+            }
+        } catch (error) {
+            console.warn('Skipping video thumbnail:', error.message);
+        }
+    }
+
+    card.status.textContent = 'Uploading…';
+
+    return new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+
     xhr.open('POST', '/api/upload', true);
 
     let lastLoaded = 0, lastTime = performance.now(), speedBps = 0;
