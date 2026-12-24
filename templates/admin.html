@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Administration · HardenedNimbus</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--line:#283752;--blue:#87baff;--muted:#a6b5cd;--card:#151f31}
+body{margin:0;background:#0b1220;color:#e5e9f0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+header{background:#111827;border-bottom:1px solid var(--line)}
+nav,main{width:min(1170px,93%);margin:auto}
+nav,.row,.identity,.tools,footer{display:flex;align-items:center;gap:12px}
+nav,.row{justify-content:space-between}
+nav{height:74px}
+svg{width:37px;padding:7px;background:linear-gradient(130deg,#408dff,#6366f1);border-radius:12px;fill:white}
+a{color:var(--blue);text-decoration:none;font-weight:600}
+a:hover{text-decoration:underline}
+.identity{color:white;font-size:17px;font-weight:700}
+main{padding:36px 0 90px}
+h1,h2,p{margin:0}
+h1{font-size:30px;letter-spacing:-.8px}
+h2{font-size:19px}
+p,small,th{color:var(--muted)}
+small{display:block;font-size:12px}
+button,input,select{font:inherit;color:inherit;background:#10192a;border:1px solid #354560;border-radius:10px;padding:10px 14px;min-height:42px}
+button,select{cursor:pointer}
+button{font-weight:600;background:#202e45}
+button:hover{filter:brightness(1.2)}
+button:disabled{opacity:.55;cursor:wait}
+.primary{background:#2868db;border-color:#427fea;color:white}
+.danger{color:#ffacb3;background:#371f2d;border-color:#713545}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+#stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:26px 0}
+article,section,dialog{background:var(--card);border-radius:18px;border:1px solid var(--line)}
+article{padding:20px;background:linear-gradient(120deg,#1b2638,#141e31)}
+article b{display:block;font-size:26px;margin:6px 0;font-variant-numeric:tabular-nums}
+article span{color:var(--blue);font-weight:600}
+article:nth-child(even) span{color:#b4adff}
+.tools{flex-wrap:wrap;padding:20px}
+.tools h2{margin-right:auto}
+#search{width:230px}
+table{width:100%;border-collapse:collapse;text-align:left}
+th,td{border-top:1px solid var(--line);padding:16px 14px}
+th{font-size:12px;background:#111b2d;font-weight:600}
+td:first-child{width:26%}
+td:last-child{text-align:right}
+tbody tr:hover{background:#1b2638}
+.name{font-weight:600;overflow-wrap:anywhere}
+.name small{font-weight:400}
+.badge{font-size:12px;font-weight:600;padding:5px 10px;border-radius:16px;display:inline-block;background:#203347;color:#bfd0e4}
+.active{color:#6ee7b7;background:#123832}
+.pending{color:#ffcf79;background:#423222}
+progress{display:block;width:130px;max-width:100%;height:6px;margin:6px 0;accent-color:#5294ff}
+#empty{text-align:center;padding:35px}
+#notice{color:#96ebcd;margin:12px 0;overflow-wrap:anywhere}
+#notice.bad,#error{color:#ffb6ba}
+dialog{padding:24px;width:min(460px,94%);color:inherit;overflow-wrap:anywhere}
+dialog::backdrop{background:#030712bf;backdrop-filter:blur(4px)}
+label{display:block;margin:16px 0 6px}
+label input:not([type=checkbox]){width:100%;margin-top:5px}
+input[type=checkbox]{min-height:0;width:17px;height:17px;vertical-align:middle;accent-color:#3b82f6}
+#quota{width:100%;min-width:0}
+#fields p,#error{margin:12px 0}
+footer{justify-content:flex-end;margin-top:22px;flex-wrap:wrap}
+.actions{display:grid;gap:10px;margin-top:18px}
+#who{overflow-wrap:anywhere}
+[hidden]{display:none!important}
+@media(max-width:850px){
+#stats{grid-template-columns:1fr 1fr;gap:9px}
+article{padding:14px}
+article b{font-size:21px}
+.tools{padding:15px;gap:8px}
+.tools h2{width:100%}
+#search{flex:1;min-width:110px;width:100px}
+thead{display:none}
+table,tbody{display:block}
+tr{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;padding:18px;border-top:1px solid var(--line)}
+td,td:first-child{display:block;width:auto;border:0;padding:0}
+td:nth-child(even){text-align:right}
+td:nth-child(3){grid-column:2;grid-row:1;text-align:right}
+td:nth-child(2){grid-column:1;grid-row:2;text-align:left;color:var(--muted)}
+td:nth-child(4) progress{margin-left:auto}
+main{padding-top:22px}
+h1{font-size:23px}
+.identity{font-size:14px;gap:6px}
+nav{height:62px;font-size:13px}
+.row button{flex-shrink:0}
+}
+</style>
+</head>
+<body>
+<header><nav><a class="identity" href="/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 20a6 6 0 0 1-1-11.9A7 7 0 0 1 18.5 9 5.5 5.5 0 1 1 19 20Z"/></svg>HardenedNimbus</a><a href="/">← My files</a></nav></header>
+<main>
+<div class="row"><div><h1>Administration</h1><p id="who">Signed in as {{ g.user.username }}</p></div><button class="primary" id="create">+ Add user</button></div>
+<div id="stats"></div>
+<div id="notice" role="status"></div>
+<section>
+<div class="tools"><h2 id="count">Users</h2><input id="search" type="search" placeholder="Search users" aria-label="Search users"><select id="filter" aria-label="Filter users"><option value="">All users</option><option>Active</option><option>Disabled</option><option>Deleting</option><option>Administrators</option></select><button id="refresh" aria-label="Refresh users and statistics">↻ Refresh</button></div>
+<table><thead><tr><th>Username</th><th>Role</th><th>Status</th><th>Storage</th><th>Last login</th><th></th></tr></thead><tbody id="users"></tbody></table>
+<p id="empty">Loading users…</p>
+</section>
+</main>
+<dialog id="modal" aria-labelledby="title"><form id="form">
+<h2 id="title"></h2><div id="fields"></div><p id="error" role="alert"></p>
+<footer><button type="button" id="cancel">Cancel</button><button class="primary" id="save">Save</button></footer>
+</form></dialog>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), me={{ g.user.id|tojson }};
+const modal=$('modal'), fields=$('fields'), save=$('save');
+let users=[], jobs=new Map(), timer, revision=0, busy=false, action;
+function node(tag,text,cls){
+  const n=document.createElement(tag); n.textContent=text;
+  if(cls)n.className=cls;
+  return n;
+}
+function notice(text,bad=false){
+  $('notice').textContent=text;
+  $('notice').className=bad?'bad':'';
+}
+function bytes(n){
+  let i=0;
+  while(n>=1024 && i<6){n/=1024;i++}
+  return n.toLocaleString(undefined,{maximumFractionDigits:2})+' '+['B','KiB','MiB','GiB','TiB','PiB','EiB'][i];
+}
+function date(s){
+  return s?new Date(s.replace(' ','T')+'Z').toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}):'Never';
+}
+async function api(path,method='GET',body){
+  const options={method,cache:'no-store'};
+  if(body!==undefined){
+    options.headers={'Content-Type':'application/json'};
+    options.body=JSON.stringify(body);
+  }
+  const r=await fetch('/api/admin/'+path,options);
+  if(r.status===401){location.replace('/login');throw Error('Session expired')}
+  const data=await r.json().catch(()=>null);
+  if(!r.ok||!data)throw Error(data?.error||'Request failed ('+r.status+')');
+  return data;
+}
+function renderStats(s){
+  $('stats').replaceChildren();
+  for(const [label,value,detail] of [
+    ['Users',s.total_users,s.active_users+' active · '+s.admin_users+' admin'],
+    ['Files',s.total_files,'Across all accounts'],
+    ['Storage used',bytes(s.total_bytes),'Original file sizes'],
+    ['Discord chunks',s.total_chunks,s.pending_deletions+' pending deletions']
+  ]){
+    const card=node('article','');
+    card.append(node('span',label),node('b',value.toLocaleString()),node('small',detail));
+    $('stats').append(card);
+  }
+}
+function render(){
+  const q=$('search').value.trim().toLowerCase(), filter=$('filter').value;
+  const rows=$('users');rows.replaceChildren();
+  for(const u of users){
+    const status=u.deletion_pending?'Deleting':u.is_active?'Active':'Disabled';
+    if(!u.username.toLowerCase().includes(q))continue;
+    if(filter && (filter==='Administrators'?!u.is_admin:filter!==status))continue;
+    const row=rows.insertRow(), name=row.insertCell();
+    name.className='name';name.textContent=u.username+(u.id===me?' (you)':'');
+    name.append(node('small',u.file_count+' file'+(u.file_count===1?'':'s')));
+    row.insertCell().textContent=u.is_admin?'Administrator':'Member';
+    const state=row.insertCell();
+    state.append(node('span',status,'badge '+(u.deletion_pending?'pending':u.is_active?'active':'')));
+    const storage=row.insertCell();storage.textContent=bytes(u.used_bytes);
+    if(u.quota_bytes!==null){
+      const bar=node('progress','');bar.max=u.quota_bytes||1;bar.value=u.used_bytes;
+      bar.setAttribute('aria-label','Storage used');storage.append(bar);
+    }
+    storage.append(node('small',u.quota_bytes===null?'Unlimited':'of '+bytes(u.quota_bytes)));
+    const login=row.insertCell();login.append(node('small','Last login'),node('span',date(u.last_login)));
+    const last=row.insertCell();
+    if(u.deletion_pending){
+      const job=jobs.get(u.id);
+      const info=node('small',job?.error||job?.status||'Checking…');last.append(info);
+      if(job?.total){
+        const bar=node('progress','');bar.max=job.total;bar.value=job.deleted+job.failed;
+        bar.setAttribute('aria-label','Deletion progress');
+        last.append(bar,node('small',job.deleted+' / '+job.total+' removed'));
+      }
+    }else{
+      const manage=node('button','Manage');
+      manage.setAttribute('aria-label','Manage '+u.username);
+      manage.onclick=()=>openForm('manage',u);last.append(manage);
+    }
+  }
+  $('count').textContent='Users ('+rows.children.length+')';
+  $('empty').hidden=!!rows.children.length;
+  $('empty').textContent='No matching users';
+}
+async function refresh(){
+  clearTimeout(timer);
+  const rev=++revision;
+  try{
+    const [stats,list]=await Promise.all([api('stats'),api('users')]);
+    if(rev!==revision)return;
+    users=list;renderStats(stats);render();
+    const pending=list.filter(u=>u.deletion_pending);
+    if(pending.length)await poll(pending,rev);
+  }catch(e){if(rev===revision){notice(e.message,true);$('empty').textContent='Could not load users. Try Refresh.'}}
+}
+async function poll(pending,rev){
+  if(rev!==revision)return;
+  let again=false,done=false;
+  await Promise.all(pending.map(async u=>{
+    try{
+      const job=await api('users/'+u.id+'/deletion');
+      if(rev!==revision)return;
+      jobs.set(u.id,job);
+      if(job.status==='completed')done=true;
+      else if(job.status!=='failed')again=true;
+    }catch(e){jobs.set(u.id,{error:e.message+' · Refresh to retry'})}
+  }));
+  if(rev!==revision)return;
+  if(done){notice('Deletion completed.');return refresh()}
+  render();
+  if(again)timer=setTimeout(()=>poll(pending,rev),1600);
+}
+function openForm(mode,u={}){
+  const self=u.id===me, url='users/'+u.id, create=mode==='create';
+  const labels={manage:'Manage account',edit:'Edit user',create:'Add user',password:'Reset password',revoke:'Revoke sessions',delete:'Delete user'};
+  fields.replaceChildren();$('error').textContent='';
+  $('title').textContent=labels[mode]+(create?'':' · '+u.username);
+  save.hidden=mode==='manage';save.className=['delete','revoke'].includes(mode)?'danger':'primary';
+  save.textContent=mode==='edit'?'Save changes':labels[mode];
+  $('cancel').textContent=mode==='manage'?'Close':'Cancel';
+  action=null;
+  if(mode==='manage'){
+    fields.append(node('p','Created '+date(u.created_at)));
+    const box=node('div','','actions');
+    for(const key of ['edit','password','revoke','delete']){
+      if(self&&key==='delete')continue;
+      const button=node('button',labels[key],key==='delete'?'danger':'');
+      button.type='button';button.onclick=()=>openForm(key,u);box.append(button);
+    }
+    fields.append(box);
+  }
+  if(create||mode==='edit'){
+    fields.innerHTML='<label>Username<input id="username" required autocomplete="off"></label>';
+    $('username').value=u.username||'';
+    if(!self){
+      fields.insertAdjacentHTML('beforeend','<label><input id="admin" type="checkbox"> Administrator</label>');
+      $('admin').checked=!!u.is_admin;
+      if(!create){
+        fields.insertAdjacentHTML('beforeend','<label><input id="active" type="checkbox"> Account active</label><small>Changing role or status signs this user out.</small>');
+        $('active').checked=u.is_active;
+      }
+    }
+    fields.insertAdjacentHTML('beforeend','<label for="quota">Storage quota</label><div class="row"><input id="quota" inputmode="numeric" placeholder="Unlimited"><select id="unit" aria-label="Quota unit"><option>GiB</option><option>MiB</option><option>TiB</option><option>Bytes</option></select></div><small>Leave blank for unlimited. Limits are saved but not enforced yet.</small>');
+    const units={Bytes:1n,MiB:1048576n,GiB:1073741824n,TiB:1099511627776n};
+    const original=u.quota_bytes==null?null:BigInt(u.quota_exact??u.quota_bytes);
+    if(original!==null){
+      const unit=['GiB','MiB','Bytes'].find(k=>original%units[k]===0n);
+      $('unit').value=unit;$('quota').value=String(original/units[unit]);
+    }
+    action=async()=>{
+      const payload={}, name=$('username').value, q=$('quota').value.trim();
+      if(create||name!==u.username)payload.username=name;
+      if(!self&&(create||$('admin').checked!==u.is_admin))payload.is_admin=$('admin').checked;
+      if(!self&&!create&&$('active').checked!==u.is_active)payload.is_active=$('active').checked;
+      if(q&&!/^\d+$/.test(q))throw Error('Use whole numbers or select a smaller unit.');
+      const quota=q?BigInt(q)*units[$('unit').value]:null;
+      if(quota!==original){
+        if(quota>9007199254740991n)throw Error('Choose a limit below 8 PiB.');
+        if(self&&quota===0n)throw Error('Your own quota cannot be zero.');
+        payload.quota_bytes=quota===null?null:Number(quota);
+      }
+      if(create)payload.password=$('password').value;
+      if(!Object.keys(payload).length)throw Error('No changes supplied.');
+      const result=await api(create?'users':url,create?'POST':'PATCH',payload);
+      if(self)$('who').textContent='Signed in as '+name.trim();
+      return (create?'User created.':'Changes saved.')+(result.stripped||name!==name.trim()?' Surrounding spaces removed from username.':'');
+    };
+  }
+  if(create||mode==='password'){
+    fields.insertAdjacentHTML('beforeend','<label>New password<input type="password" id="password" autocomplete="new-password" required></label><small>8–256 characters</small>');
+    if(!create)action=async()=>{
+      await api(url+'/password','POST',{password:$('password').value});
+      return 'Password reset. Sessions revoked.';
+    };
+  }
+  if(mode==='revoke')action=async()=>{await api(url+'/revoke','POST');return 'Sessions revoked.'};
+  if(['revoke','password'].includes(mode))fields.append(node('p',self?'You will need to sign in again on every device.':'This signs the user out on every device.'));
+  if(mode==='delete'){
+    fields.append(node('p','This permanently deletes the account, its '+u.file_count+' files and their Discord attachments. This cannot be undone.'));
+    const label=node('label','Type “'+u.username+'” to confirm');
+    const confirm=node('input','');confirm.id='confirm';confirm.required=true;confirm.autocomplete='off';
+    label.append(confirm);fields.append(label);
+    action=async()=>{
+      if(confirm.value!==u.username)throw Error('The username must match exactly.');
+      await api(url,'DELETE');return 'Deletion requested for '+u.username+'.';
+    };
+  }
+  if(!modal.open)modal.showModal();
+  fields.querySelector('input,button')?.focus();
+  $('form').onsubmit=async event=>{
+    event.preventDefault();
+    if(busy||!action)return;
+    busy=true;save.disabled=$('cancel').disabled=true;
+    $('error').textContent='';
+    try{
+      const message=await action();
+      modal.close();
+      if(self&&['revoke','password'].includes(mode)){location.replace('/login');return}
+      notice(message);refresh();
+    }catch(e){$('error').textContent=e.message}
+    finally{busy=false;save.disabled=$('cancel').disabled=false}
+  };
+}
+modal.oncancel=e=>{if(busy)e.preventDefault()};
+modal.onclose=()=>{fields.replaceChildren();action=null};
+$('cancel').onclick=()=>modal.close();
+$('search').oninput=$('filter').onchange=render;
+$('refresh').onclick=()=>{notice('');refresh()};
+$('create').onclick=()=>openForm('create');
+window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
+refresh();
+</script>
+</body>
+</html>

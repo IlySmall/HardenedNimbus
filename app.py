@@ -49,6 +49,7 @@ import mimetypes
 import threading
 import sqlite3
 import random
+import click
 from collections import OrderedDict
 from urllib.parse import urlparse, parse_qs
 from datetime import datetime, UTC
@@ -56,10 +57,13 @@ import logging
 from logging.handlers import RotatingFileHandler
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
-
-from flask import Flask, request, jsonify, render_template, Response, send_file
+from itsdangerous import exc
+from werkzeug.security import generate_password_hash, check_password_hash
+from flask import Flask, request, jsonify, render_template, Response, send_file, session, g, redirect, url_for, abort
 from werkzeug.utils import secure_filename
+from functools import wraps
 import requests
+import secrets
 
 try:
     from PIL import Image, ImageOps
@@ -82,6 +86,9 @@ LOG_BACKUPS = int(os.getenv("NIMBUS_LOG_BACKUPS", "5"))
 CACHE_MAX_BYTES = int(os.getenv("NIMBUS_CACHE_SIZE_MB", "256")) * 1024 * 1024
 THUMBNAIL_SIZE = int(os.getenv("NIMBUS_THUMBNAIL_SIZE", "320"))
 THUMBNAIL_QUALITY = int(os.getenv("NIMBUS_THUMBNAIL_QUALITY", "80"))
+DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(32))
+PUBLIC_ENDPOINTS = {"login", "logout", "static", "login_page"}
+USER_DELETE_TIMEOUT = int(os.getenv("NIMBUS_USER_DELETE_TIMEOUT", "30"))
 
 THUMBNAIL_DIR = os.path.join(
     APP_ROOT,
@@ -171,6 +178,8 @@ os.makedirs(TEMP_STORAGE, exist_ok=True)
 
 app = Flask(__name__)
 
+app.config["SECRET_KEY"] = os.environ["NIMBUS_SECRET_KEY"]
+
 # ---------------------------------------------------------------------------
 # In-memory live upload progress
 # ---------------------------------------------------------------------------
@@ -181,6 +190,8 @@ app = Flask(__name__)
 _progress_lock = threading.Lock()
 UPLOAD_PROGRESS = {}
 _PROGRESS_TTL_SECONDS = 30 * 60  # forget finished jobs after 30 minutes
+DELETION_PROGRESS = {}
+_deletion_lock = threading.Lock()
 
 
 def _purge_old_progress():
@@ -263,8 +274,6 @@ def delete_thumbnail(file_id):
             file_id, type(exc).__name__
         )
 
-def generate_video_thumbnail():
-    pass
 # ---------------------------------------------------------------------------
 # sqlite database helpers
 # ---------------------------------------------------------------------------
@@ -282,9 +291,26 @@ def init_db():
     captured_date TEXT,
     uploaded_at TEXT NOT NULL,
     source TEXT NOT NULL,
-    encryption_version INTEGER NOT NULL DEFAULT 0
+    encryption_version INTEGER NOT NULL DEFAULT 0,
+    owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE
     )""")
-    cur.execute("CREATE TABLE IF NOT EXISTS folders(path TEXT PRIMARY KEY NOT NULL)")
+    cur.execute("""CREATE TABLE IF NOT EXISTS users(
+    id TEXT PRIMARY KEY NOT NULL,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_login TEXT,
+    session_version INTEGER NOT NULL DEFAULT 1,
+    quota_bytes INTEGER DEFAULT NULL,
+    deletion_pending INTEGER NOT NULL DEFAULT 0
+    )""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS folders(
+    owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    PRIMARY KEY (owner_id, path)
+    )""")
     cur.execute("""CREATE TABLE IF NOT EXISTS chunks(
     file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     chunk_index INTEGER NOT NULL,
@@ -297,6 +323,9 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_chunks_message_id
         ON chunks(message_id)
     """)
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS idx_files_owner_folder
+        ON files(owner_id, folder_path)""")
     db.commit()
     db.close()
 
@@ -314,15 +343,15 @@ def add_file_record(record):
     try:
         cur = db.cursor()
         cur.execute("""INSERT INTO files(
-        id, filename, relative_path, folder_path, size_bytes, chunk_count, captured_date, uploaded_at, source, encryption_version) VALUES(
-        :id, :filename, :relative_path, :folder_path, :size_bytes, :chunk_count, :captured_date, :uploaded_at, :source, :encryption_version)""", record)
+        id, filename, relative_path, folder_path, size_bytes, chunk_count, captured_date, uploaded_at, source, encryption_version, owner_id) VALUES(
+        :id, :filename, :relative_path, :folder_path, :size_bytes, :chunk_count, :captured_date, :uploaded_at, :source, :encryption_version, :owner_id)""", record)
         path = normalize_path(record.get("folder_path", ""))
         if path:
             parts = path.split("/")
             prefix = ""
             for part in parts:
                 prefix = f"{prefix}/{part}" if prefix else part
-                cur.execute("INSERT OR IGNORE INTO folders(path) VALUES(?)", (prefix,))
+                cur.execute("INSERT OR IGNORE INTO folders(owner_id, path) VALUES(?, ?)", (record["owner_id"], prefix))
         chunks = record.get("chunks", [])
         cur.executemany("""INSERT INTO chunks(file_id, chunk_index, message_id, cdn_url, size_bytes) VALUES(:id,:index,:message_id,:cdn_url,:size_bytes)""", ({**chunk,"id": record["id"]} for chunk in chunks))
         db.commit()
@@ -332,24 +361,27 @@ def add_file_record(record):
     finally:
         db.close()
 
-def remove_file_record(file_id):
+def remove_file_record(file_id, owner_id):
     db = load_db_sql()
     try:
         cur = db.cursor()
-        cur.execute("DELETE FROM files WHERE id = :id", {"id": file_id})
+        cur.execute("DELETE FROM files WHERE id = :id AND owner_id = :owner_id", {"id": file_id, "owner_id": owner_id})
         db.commit()
-        delete_thumbnail(file_id)
+        deleted = cur.rowcount > 0
+        if deleted:
+            delete_thumbnail(file_id)
     except Exception:
         db.rollback()
         raise
     finally:
         db.close()
+    return deleted
 
-def find_file_record(file_id):
+def find_file_record(file_id, owner_id):
     db = load_db_sql()
     try:
         cur = db.cursor()
-        cur.execute("SELECT * FROM files WHERE id = :id", {"id": file_id})
+        cur.execute("SELECT * FROM files WHERE id = :id AND owner_id = :owner_id", {"id": file_id, "owner_id": owner_id})
         row = cur.fetchone()
         if row is None:
             return None
@@ -370,7 +402,7 @@ def sanitize_folder_segment(segment):
         return None
     return segment
 
-def create_folder(raw_path):
+def create_folder(raw_path, owner_id):
     raw_path = normalize_path(raw_path)
     segments = [sanitize_folder_segment(s) for s in raw_path.split("/")]
     segments = [s for s in segments if s]
@@ -382,7 +414,7 @@ def create_folder(raw_path):
         prefix = ""
         for part in segments:
             prefix = f"{prefix}/{part}" if prefix else part
-            cur.execute("INSERT OR IGNORE INTO folders(path) VALUES(?)", (prefix,))
+            cur.execute("INSERT OR IGNORE INTO folders(owner_id, path) VALUES(?, ?)", (owner_id, prefix))
         already_existed = cur.rowcount == 0
         db.commit()
         return prefix, already_existed
@@ -392,11 +424,11 @@ def create_folder(raw_path):
     finally:
         db.close()
 
-def all_folder_paths():
+def all_folder_paths(owner_id):
     db = load_db_sql()
     try:
         cur = db.cursor()
-        cur.execute("SELECT path FROM folders ORDER BY path")
+        cur.execute("SELECT path FROM folders WHERE owner_id = :owner_id ORDER BY path", {"owner_id": owner_id})
         return [row["path"] for row in cur]
     finally:
         db.close()
@@ -421,6 +453,7 @@ def extract_captured_date(filepath):
     except Exception:
         return None
     return None
+
 # ---------------------------------------------------------------------------
 # Discord url helper
 # ---------------------------------------------------------------------------
@@ -435,7 +468,6 @@ def is_url_expired(url):
     except (KeyError, ValueError):
         return True
     return False
-
 
 # ---------------------------------------------------------------------------
 # Encryption
@@ -497,6 +529,82 @@ def cache_put(key, data):
             _cache_size -= len(old_data)
 
 # ---------------------------------------------------------------------------
+# Users
+# ---------------------------------------------------------------------------
+
+class UserAlreadyExistsError(ValueError):
+    pass
+
+def create_user(username, password, is_admin=False, quota_bytes=None):
+    stripped_username = username.strip()
+    stripped = stripped_username != username
+    username = stripped_username
+    if len(username) not in range(3,33):
+        logger.error("Invalid username - bad length")
+        raise ValueError("Invalid username - bad length")
+    if len(password) not in range(8,257):
+        logger.error("Invalid password - bad length")
+        raise ValueError("Invalid password - bad length")
+    if quota_bytes is not None and quota_bytes < 0:
+        logger.error("Invalid quota bytes - can't be below 0")
+        raise ValueError("Invalid quota bytes - can't be below 0")
+    user_id = uuid.uuid4().hex
+    password_hash = generate_password_hash(password)
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""INSERT INTO users (
+        id, username, password_hash, is_admin, quota_bytes
+        )
+        VALUES (
+            :id, :username, :password_hash, :is_admin, :quota_bytes
+        )""", {"id": user_id, "username": username, "is_admin": is_admin, "password_hash": password_hash, "quota_bytes": quota_bytes})
+        db.commit()
+    except sqlite3.IntegrityError as exc:
+        db.rollback()
+        if "users.username" in str(exc):
+            raise UserAlreadyExistsError("Username already exists") from exc
+        raise
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    return user_id, username, stripped
+
+def find_user(username):
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""SELECT * FROM users WHERE username = :username""", {"username": username.strip()})
+        row = cur.fetchone()
+        return dict(row) if row is not None else None
+    finally:
+        db.close()
+
+def find_user_by_id(user_id):
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""SELECT * FROM users WHERE id = :id""", {"id": user_id})
+        row = cur.fetchone()
+        return dict(row) if row is not None else None
+    finally:
+        db.close()
+
+def verify_credentials(username, password):
+    user = find_user(username)
+    if user is None:
+        check_password_hash(DUMMY_PASSWORD_HASH, password) #lol lmao fake an account existing
+        return None
+    if not check_password_hash(user["password_hash"], password):
+        return None
+    if user["is_active"] == 0:
+        return None #nuh uh
+    user.pop("password_hash", None) #you don't need that :3
+    return user
+
+# ---------------------------------------------------------------------------
 # Discord webhook helpers
 # ---------------------------------------------------------------------------
 
@@ -554,8 +662,6 @@ def handle_rate_limit(resp, scope):
         )
     return False
 
-
-
 def push_bytes_to_discord(data_bytes, filename, upload_id=None, max_retries=DISCORD_MAX_RETRIES):
     url = f"{DISCORD_WEBHOOK_URL}?wait=true"
     attempt = 0
@@ -605,7 +711,6 @@ def push_bytes_to_discord(data_bytes, filename, upload_id=None, max_retries=DISC
         raise RuntimeError(
             f"Discord upload failed ({resp.status_code}): {resp.text[:300]}"
         )
-
 
 def delete_from_discord(message_id):
     max_retries = DISCORD_MAX_RETRIES
@@ -750,18 +855,22 @@ def download_chunk(chunk, file_id, encryption_version):
 
         data = resp.content
 
-        print("Expected size:", chunk["size_bytes"])
-        print("Received size:", len(data))
-        print("HTTP status:", resp.status_code)
-        print("Content-Type:", resp.headers.get("Content-Type"))
-        print("Content-Length:", resp.headers.get("Content-Length"))
-        print("Content-Encoding:", resp.headers.get("Content-Encoding"))
-        print("Content-Range:", resp.headers.get("Content-Range"))
-        print("CDN hostname:", urlparse(resp.url).hostname)
-        print("First 16 bytes:", data[:16].hex())
+        expected_wire_size = chunk["size_bytes"] + (28 if encryption_version == 1 else 0)
+
+        logger.debug(
+            "Chunk received | expected=%d received=%d encryption=%d",
+            expected_wire_size,
+            len(resp.content),
+            encryption_version
+        )
 
         if encryption_version == 1:
             data = decrypt_chunk(data, file_id, chunk["index"])
+            logger.debug(
+                "Chunk decrypted | expected=%d actual=%d",
+                chunk["size_bytes"],
+                len(data)
+            )
 
         elif encryption_version != 0:
             raise ValueError(
@@ -792,14 +901,11 @@ def download_chunk(chunk, file_id, encryption_version):
         cache_put(key, data)
         return data
 
-
-
 def reassemble_file_bytes(record):
     buf = io.BytesIO()
     for chunk in sorted(record["chunks"], key=lambda c: c["index"]):
         buf.write(download_chunk(chunk, record["id"], record["encryption_version"]))
     return buf.getvalue()
-
 
 def stream_reassembled_file(record):
     for chunk in sorted(record["chunks"], key=lambda c: c["index"]):
@@ -810,7 +916,7 @@ def stream_reassembled_file(record):
 # Background upload job — this is what makes progress "live"
 # ---------------------------------------------------------------------------
 
-def _process_upload_job(upload_id, temp_path, original_name, relative_path, folder_path, source, thumbnail_data=None):
+def _process_upload_job(upload_id, temp_path, original_name, relative_path, folder_path, source, owner_id, thumbnail_data=None, last_modified=None):
     """Runs in a background thread. Splits the file into chunks, uploads
     each one to Discord, and keeps UPLOAD_PROGRESS[upload_id] current the
     whole way through so the frontend can poll live status + an ETA."""
@@ -819,6 +925,19 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
         total_size = os.path.getsize(temp_path)
         total_chunks = max(1, math.ceil(total_size / CHUNK_SIZE))
         captured_date = extract_captured_date(temp_path)
+        if not captured_date and last_modified:
+            try:
+                captured_date = datetime.fromtimestamp(
+                    last_modified / 1000,
+                    tz=UTC
+                ).isoformat(timespec="seconds")
+            except (ValueError, OverflowError, OSError):
+                pass
+
+        if not captured_date:
+            captured_date = datetime.now(UTC).isoformat(
+                timespec="seconds"
+            )
 
         with open(temp_path, "rb") as f:
             index = 0
@@ -852,6 +971,7 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
 
         record = {
             "id": file_id,
+            "owner_id":owner_id,
             "filename": original_name,
             "relative_path": relative_path,
             "folder_path": folder_path,
@@ -884,6 +1004,11 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
                     "Thumbnail generation failed | file=%s error=%s",
                     record["id"], type(exc).__name__
                 )
+        logger.debug(
+            "Processing thumbnail | mime=%s received=%s",
+            mime_type,
+            thumbnail_data is not None
+        )
 
         with _progress_lock:
             UPLOAD_PROGRESS[upload_id].update({
@@ -911,6 +1036,141 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
         except OSError:
             pass
 
+# ---------------------------------------------------------------------------
+# Background user deletion job — this is what makes deleting terabytes at a time remotely bearable
+# ---------------------------------------------------------------------------
+
+def _process_user_deletion(user_id, admin_id):
+    try:
+        deadline = time.monotonic() + USER_DELETE_TIMEOUT * 60
+        with _deletion_lock:
+            DELETION_PROGRESS[user_id]["status"] = "waiting"
+        while True:
+            with _progress_lock:
+                uploading = any(
+                    prog["owner_id"] == user_id
+                    and prog["status"] not in ("done", "error")
+                    for prog in UPLOAD_PROGRESS.values()
+                )
+            if not uploading:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for active uploads")
+
+            time.sleep(1)
+
+        user = find_user_by_id(user_id)
+
+        if not user or not user["deletion_pending"]:
+            raise RuntimeError("User deletion is no longer pending")
+
+        db = load_db_sql()
+        try:
+            cur = db.cursor()
+            cur.execute("""SELECT chunks.message_id
+                FROM chunks
+                JOIN files ON chunks.file_id = files.id
+                WHERE files.owner_id = :id
+            """, {"id": user_id})
+            messages = [row["message_id"] for row in cur]
+            cur.execute("""SELECT id FROM files WHERE owner_id = :id""", {"id": user_id})
+            files = [row["id"] for row in cur]
+        finally:
+            db.close()
+
+        with _deletion_lock:
+            DELETION_PROGRESS[user_id]= {
+                "status": "deleting",
+                "total": len(messages),
+                "deleted": 0,
+                "failed": 0,
+                "error": None
+            }
+        for message in messages:
+            success = delete_from_discord(message)
+            with _deletion_lock:
+                if success:
+                    DELETION_PROGRESS[user_id]["deleted"] += 1
+                else:
+                    DELETION_PROGRESS[user_id]["failed"] += 1
+        with _deletion_lock:
+            progress = DELETION_PROGRESS[user_id]
+
+            if progress["failed"] > 0:
+                progress["status"] = "failed"
+                progress["error"] = (
+                    f"Failed to delete {progress['failed']} Discord messages"
+                )
+                logger.error(
+                    "User deletion incomplete | user=%s failed=%d",
+                    user_id, progress["failed"]
+                )
+                return
+        for file_id in files:
+            delete_thumbnail(file_id)
+        db = load_db_sql()
+        try:
+            cur = db.cursor()
+            cur.execute("""DELETE FROM users
+                WHERE id = :id AND deletion_pending = 1""", {"id": user_id})
+            if cur.rowcount != 1:
+                raise RuntimeError("User deletion failed or no longer pending")
+            db.commit()
+            with _deletion_lock:
+                DELETION_PROGRESS[user_id]["status"] = "completed"
+
+            logger.info(
+                "User deletion completed | admin=%s target=%s",
+                admin_id, user_id
+            )
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    except Exception:
+        logger.exception(
+            "Deletion worker failure | admin=%s target=%s",
+            admin_id, user_id
+        )
+        with _deletion_lock:
+            DELETION_PROGRESS[user_id]["status"] = "failed"
+            DELETION_PROGRESS[user_id]["error"] = "Internal deletion error"
+
+
+def resume_pending_deletions():
+    jobs = 0
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""SELECT id FROM users WHERE deletion_pending = 1""")
+        user_ids = [row["id"] for row in cur]
+    finally:
+        db.close()
+    for user_id in user_ids:
+        if start_deletion_job(user_id):
+            jobs += 1
+    logger.info("Deletion jobs resumed: %d", jobs)
+
+
+def start_deletion_job(user_id, admin_id=None):
+    with _deletion_lock:
+        current = DELETION_PROGRESS.get(user_id)
+        if current and current["status"] != "failed":
+            return False
+        DELETION_PROGRESS[user_id] = {
+            "status": "pending", "total": 0, "deleted": 0, "failed": 0, "error": None
+        }
+    try:
+        threading.Thread(target=_process_user_deletion,
+                         args=(user_id, admin_id), daemon=True).start()
+    except Exception:
+        with _deletion_lock:
+            DELETION_PROGRESS[user_id].update(status="failed", error="Worker could not start")
+        raise
+    return True
+
 
 # ---------------------------------------------------------------------------
 # Routes — pages
@@ -930,10 +1190,11 @@ def list_files():
     db = load_db_sql()
     try:
         cur = db.cursor()
-        cur.execute("SELECT * FROM files ORDER BY uploaded_at DESC")
+        cur.execute("SELECT * FROM files WHERE owner_id = :owner_id ORDER BY uploaded_at DESC", {"owner_id": g.user["id"]})
         results = []
         for row in cur:
             row = dict(row)
+            row.pop("owner_id", None)
             row["is_chunked"] = row["chunk_count"] > 1
             results.append(row)
         return jsonify(results)
@@ -958,12 +1219,16 @@ def upload_file():
         return jsonify({"error": "No file part in request"}), 400
 
     upload = request.files["file"]
-
+    last_modified = request.form.get("last_modified", type=int)
     thumbnail = request.files.get("thumbnail")
     thumbnail_data = None
 
     if thumbnail:
         thumbnail_data = thumbnail.read(1024 * 1024 + 1)
+        logger.debug(
+            "Received thumbnail | size=%d",
+            len(thumbnail_data) if thumbnail_data else 0
+        )
 
         if len(thumbnail_data) > 1024 * 1024:
             logger.warning("Uploaded thumbnail exceeds 1 MiB, ignoring")
@@ -988,7 +1253,17 @@ def upload_file():
     upload_id = uuid.uuid4().hex
 
     with _progress_lock:
+        user = find_user_by_id(g.user["id"])
+
+        if not user or not user["is_active"] or user["deletion_pending"]:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                logger.warning("Could not remove rejected upload %s", upload_id)
+            return jsonify({"error": "Account unavailable"}), 403
+
         UPLOAD_PROGRESS[upload_id] = {
+            "owner_id": user["id"],
             "status": "in_progress",
             "chunk_index": 0,
             "chunk_total": total_chunks,
@@ -1003,7 +1278,7 @@ def upload_file():
 
     thread = threading.Thread(
         target=_process_upload_job,
-        args=(upload_id, temp_path, original_name, relative_path, folder_path, source),
+        args=(upload_id, temp_path, original_name, relative_path, folder_path, source, g.user["id"], thumbnail_data, last_modified),
         daemon=True,
     )
     thread.start()
@@ -1019,14 +1294,20 @@ def upload_file():
 def upload_status(upload_id):
     with _progress_lock:
         prog = UPLOAD_PROGRESS.get(upload_id)
-    if not prog:
-        return jsonify({"error": "Unknown upload_id"}), 404
-    return jsonify(prog)
+        if prog is None or prog["owner_id"] != g.user["id"]:
+            return jsonify({"error": "Unknown upload_id"}), 404
+        result = dict(prog)
+        if result.get("record"):
+            result["record"] = dict(result["record"])
+            result["record"].pop("chunks", None)
+            result["record"].pop("owner_id", None)
+        result.pop("owner_id", None)
+    return jsonify(result)
 
 
 @app.route("/api/files/<file_id>", methods=["DELETE"])
 def delete_file(file_id):
-    record = find_file_record(file_id)
+    record = find_file_record(file_id, g.user["id"])
     if not record:
         return jsonify({"error": "File not found"}), 404
 
@@ -1038,7 +1319,7 @@ def delete_file(file_id):
     if not all_ok:
         return jsonify({"error": "Failed to delete one or more chunks from Discord"}), 502
 
-    remove_file_record(file_id)
+    remove_file_record(file_id, g.user["id"])
     return jsonify({"success": True})
 
 
@@ -1048,13 +1329,13 @@ def bulk_delete():
     deleted, failed = [], []
 
     for file_id in ids:
-        record = find_file_record(file_id)
+        record = find_file_record(file_id, g.user["id"])
         if not record:
             failed.append(file_id)
             continue
         ok = all(delete_from_discord(c["message_id"]) for c in record.get("chunks", []))
         if ok:
-            remove_file_record(file_id)
+            remove_file_record(file_id, g.user["id"])
             deleted.append(file_id)
         else:
             failed.append(file_id)
@@ -1066,7 +1347,7 @@ def bulk_delete():
 def download_file(file_id):
     """Reassemble a file's chunks (in order) and stream it back as one
     download with the original filename."""
-    record = find_file_record(file_id)
+    record = find_file_record(file_id, g.user["id"])
     if not record or not record.get("chunks"):
         return jsonify({"error": "File not found"}), 404
 
@@ -1087,7 +1368,7 @@ def preview_file(file_id):
     before it's fully downloaded, since the <video> tag can request just
     the byte range it needs to keep playing.
     """
-    record = find_file_record(file_id)
+    record = find_file_record(file_id, g.user["id"])
     if not record or not record.get("chunks"):
         return jsonify({"error": "File not found"}), 404
 
@@ -1147,7 +1428,7 @@ def preview_file(file_id):
 @app.route("/api/files/bulk-download", methods=["POST"])
 def bulk_download():
     ids = (request.get_json(silent=True) or {}).get("ids", [])
-    records = [find_file_record(i) for i in ids]
+    records = [find_file_record(i, g.user["id"]) for i in ids]
     records = [r for r in records if r]
 
     if not records:
@@ -1181,7 +1462,7 @@ def thumbnail_file(file_id):
     db = load_db_sql()
     try:
         cur = db.cursor()
-        cur.execute("SELECT id, filename, size_bytes FROM files WHERE id = :id", {"id": file_id})
+        cur.execute("SELECT id, filename, size_bytes FROM files WHERE id = :id AND owner_id = :owner_id", {"id": file_id, "owner_id": g.user["id"]})
         record = cur.fetchone()
     finally:
         db.close()
@@ -1195,7 +1476,7 @@ def thumbnail_file(file_id):
         if record["size_bytes"] > 100 * 1024 * 1024:
             return jsonify({"error": "Image too large for thumbnail generation"}), 413
         try:
-            full_record = find_file_record(file_id)
+            full_record = find_file_record(file_id, g.user["id"])
             if full_record is None:
                 return jsonify({"error": "File not found"}), 404
             reassembled_bytes = reassemble_file_bytes(full_record)
@@ -1214,7 +1495,7 @@ def thumbnail_file(file_id):
                 file_id, type(exc).__name__
             )
     response = Response(thumbnail, mimetype="image/webp")
-    response.headers["Cache-Control"] = "private, max-age=86400"
+    response.headers["Cache-Control"] = "private, no-store"
     return response
 
 # ---------------------------------------------------------------------------
@@ -1223,7 +1504,7 @@ def thumbnail_file(file_id):
 
 @app.route("/api/folders", methods=["GET"])
 def get_folders():
-    return jsonify(all_folder_paths())
+    return jsonify(all_folder_paths(g.user["id"]))
 
 
 @app.route("/api/folders", methods=["POST"])
@@ -1233,7 +1514,7 @@ def post_folder():
     if not normalize_path(raw_path):
         return jsonify({"error": "Folder name is required"}), 400
 
-    result = create_folder(raw_path)
+    result = create_folder(raw_path, g.user["id"])
     if not result:
         return jsonify({"error": "Invalid folder name"}), 400
 
@@ -1252,6 +1533,7 @@ def delete_folder_route():
     Path is sent as JSON (not a URL segment) since folder paths contain
     slashes.
     """
+    owner_id = g.user["id"]
     data = request.get_json(silent=True) or {}
     raw_path = normalize_path(data.get("path", ""))
     if not raw_path:
@@ -1261,16 +1543,17 @@ def delete_folder_route():
     try:
         cur = db.cursor()
         cur.execute("""SELECT id FROM files
-        WHERE folder_path = :path
-        OR instr(folder_path, :prefix) = 1
-        """, {"path": raw_path, "prefix": raw_path + "/"})
+        WHERE owner_id = :owner_id
+        AND (folder_path = :path
+        OR instr(folder_path, :prefix) = 1)
+        """, {"path": raw_path, "prefix": raw_path + "/", "owner_id": owner_id})
         target_files = [row["id"] for row in cur.fetchall()]
     finally:
         db.close()
 
     deleted_ids, failed_ids = [], []
     for file_id in target_files:
-        r = find_file_record(file_id)
+        r = find_file_record(file_id, g.user["id"])
         if r is None:
             continue
         ok = all(delete_from_discord(c["message_id"]) for c in r.get("chunks", []))
@@ -1282,11 +1565,12 @@ def delete_folder_route():
     db = load_db_sql()
     try:
         cur = db.cursor()
-        cur.executemany("""DELETE FROM files WHERE id=:id""", ({"id": file_id} for file_id in deleted_ids))
+        cur.executemany("""DELETE FROM files WHERE id=:id AND owner_id = :owner_id""", ({"id": file_id, "owner_id": owner_id} for file_id in deleted_ids))
         if not failed_ids:
             cur.execute("""DELETE FROM folders
-            WHERE path = :path
-            OR instr(path, :prefix) = 1""", {"path": raw_path, "prefix": raw_path + "/"})
+            WHERE owner_id = :owner_id AND
+            (path = :path
+            OR instr(path, :prefix) = 1)""", {"path": raw_path, "prefix": raw_path + "/", "owner_id": owner_id})
         db.commit()
         for file_id in deleted_ids:
             delete_thumbnail(file_id)
@@ -1303,7 +1587,405 @@ def delete_folder_route():
         "folder_removed": not failed_ids,
     })
 
+# ---------------------------------------------------------------------------
+# Routes — auth
+# ---------------------------------------------------------------------------
+
+@app.route("/login", methods=["GET"])
+def login_page():
+    return render_template("login.html")
+
+@app.route("/api/login", methods=["POST"])
+def login():
+    data = request.get_json(silent=True)
+    if isinstance(data, dict):
+        if isinstance(data.get("password"), str) and isinstance(data.get("username"), str):
+            user = verify_credentials(data.get("username"), data.get("password"))
+            if user is not None:
+                db = load_db_sql()
+                try:
+                    cur = db.cursor()
+                    cur.execute("""UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = :id""",
+                                {"id": user["id"]})
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
+                finally:
+                    db.close()
+                session.clear()
+                session["user_id"] = user["id"]
+                session["session_version"] = user["session_version"]
+                session.permanent = data.get("remember_me") is True
+                return jsonify({"success": True, "username": user["username"], "is_admin": bool(user["is_admin"]) }), 200
+            return jsonify({"error": "Invalid username or password"}), 401
+        else:
+            return jsonify({"error": "Invalid username or password"}), 401
+    else: return jsonify({"error": "Invalid request format"}), 400
+
+@app.route("/api/logout", methods=["POST"])
+def logout():
+    user_id = session.get("user_id")
+    session.clear()
+    if user_id:
+        logger.info("User logged out | user=%s", user_id)
+    return jsonify({"success": True}), 200
+
+@app.before_request
+def require_authentication():
+    def reject_authentication():
+        session.clear()
+
+        if request.path.startswith("/api/"):
+            return jsonify({"error": "Authentication required"}), 401
+
+        return redirect(url_for("login_page"))
+
+    if request.endpoint in PUBLIC_ENDPOINTS:
+        return None
+    user_id = session.get("user_id")
+    session_version = session.get("session_version")
+    if user_id is None or session_version is None:
+        return reject_authentication()
+    user = find_user_by_id(user_id)
+    if user is None:
+        return reject_authentication()
+    if user["session_version"] != session_version:
+        return reject_authentication()
+    if user["is_active"] == 0:
+        return reject_authentication()
+    user.pop("password_hash", None)
+    g.user = user
+    return None
+
+
+
+# ---------------------------------------------------------------------------
+# Routes — admin
+# ---------------------------------------------------------------------------
+@app.cli.command("create-admin")
+def create_admin():
+    """Create an administrator account.
+
+    Interactively prompts for a username and password.
+    Administrators receive unlimited storage by default
+    and can manage other user accounts.
+    """
+    try:
+        username = click.prompt("Username")
+        password = click.prompt("Password", hide_input=True, confirmation_prompt=True)
+        user_id, username, stripped = create_user(
+            username, password, is_admin=True
+        )
+        click.secho("Administrator created successfully!", fg="green")
+        if stripped:
+            click.secho(
+                "Leading and trailing whitespace removed from username.",
+                fg="yellow"
+            )
+        click.echo(f"Username: {username}")
+        click.echo(f"User ID: {user_id}")
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+def admin_required(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        if not g.user["is_admin"]:
+            if request.path.startswith("/api/"):
+                return jsonify({"error": "Admin privileges required"}), 403
+            abort(403)
+
+        return func(*args, **kwargs)
+
+    return wrapper
+
+@app.route("/admin")
+@admin_required
+def admin_page():
+    return render_template("admin.html")
+
+@app.route("/api/admin/users", methods=["GET"])
+@admin_required
+def admin_list_users():
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""
+        SELECT
+            users.id,
+            users.username,
+            users.is_admin, 
+            users.is_active,
+            users.created_at,
+            users.last_login,
+            users.deletion_pending,
+            users.quota_bytes,
+            COALESCE(SUM(files.size_bytes), 0) AS used_bytes,
+            COUNT(files.id) AS file_count
+        FROM users
+        LEFT JOIN files ON files.owner_id = users.id
+        GROUP BY users.id
+        ORDER BY users.username COLLATE NOCASE
+        """)
+        users = []
+        for row in cur:
+            user = dict(row)
+            user["is_admin"] = bool(user["is_admin"])
+            user["is_active"] = bool(user["is_active"])
+            user["deletion_pending"] = bool(user["deletion_pending"])
+            # Preserve exact byte counts beyond JavaScript's safe integer range.
+            if user["quota_bytes"] is not None and user["quota_bytes"] > 2**53 - 1:
+                user["quota_exact"] = str(user["quota_bytes"])
+            users.append(user)
+
+        return jsonify(users), 200
+    finally:
+        db.close()
+
+@app.route("/api/admin/users", methods=["POST"])
+@admin_required
+def admin_create_user():
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid input"}), 400
+
+    username = data.get("username")
+    password = data.get("password")
+    is_admin = data.get("is_admin", False)
+    quota_bytes = data.get("quota_bytes")
+
+    if quota_bytes is not None and (
+            type(quota_bytes) is not int or not 0 <= quota_bytes <= 2**63 - 1
+    ):
+        return jsonify({"error": "Invalid quota"}), 400
+
+    if not isinstance(username, str) or not isinstance(password, str):
+        return jsonify({"error": "Invalid credentials format"}), 400
+
+    if not isinstance(is_admin, bool):
+        return jsonify({"error": "Invalid admin flag"}), 400
+
+    try:
+        user_id, username, stripped = create_user(
+            username, password, is_admin, quota_bytes
+        )
+    except UserAlreadyExistsError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({
+        "success": True,
+        "id": user_id,
+        "username": username,
+        "stripped": stripped
+    }), 201
+
+@app.route("/api/admin/users/<user_id>", methods=["PATCH"])
+@admin_required
+def admin_update_user(user_id):
+    data = request.get_json(silent=True)
+    user = find_user_by_id(user_id)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid input"}), 400
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+    updates = {}
+    if "username" in data:
+        if not isinstance(data["username"], str):
+            return jsonify({"error": "Invalid username"}), 400
+        if len(data["username"].strip()) not in range(3,33):
+            return jsonify({"error": "Invalid username"}), 400
+        updates["username"] = data["username"].strip()
+
+    if "is_admin" in data:
+        if user_id == g.user["id"]:
+            return jsonify({"error": "What the fuck are you doing?"}), 403
+        if not isinstance(data["is_admin"], bool):
+            return jsonify({"error": "Invalid is_admin flag"}), 400
+        updates["is_admin"] = data["is_admin"]
+    if "quota_bytes" in data:
+        quota = data["quota_bytes"]
+        if quota is not None and (
+                type(quota) is not int or not 0 <= quota <= 2 ** 63 - 1
+        ):
+            return jsonify({"error": "Invalid quota_bytes"}), 400
+        if quota == 0 and user_id == g.user["id"]:
+            return jsonify({"error": "What the fuck are you doing?"}), 403
+        updates["quota_bytes"] = data["quota_bytes"]
+    if "is_active" in data:
+        if user_id == g.user["id"]:
+            return jsonify({"error": "What the fuck are you doing?"}), 403
+        if not isinstance(data["is_active"], bool):
+            return jsonify({"error": "Invalid is_active flag"}), 400
+        updates["is_active"] = data["is_active"]
+    if not updates:
+        return jsonify({"error": "No changes supplied"}), 400
+    assignments = ", ".join(f"{key} = :{key}" for key in updates)
+
+    if any(
+            key in updates and updates[key] != user[key]
+            for key in ("is_admin", "is_active")
+    ):
+        assignments += ", session_version = session_version + 1"
+
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute(f"UPDATE users SET {assignments} WHERE id = :id AND deletion_pending = 0",
+                    {**updates, "id": user_id})
+        if cur.rowcount != 1:
+            db.rollback()
+            return jsonify({"error": "User unavailable or pending deletion"}), 409
+        db.commit()
+        return jsonify({"success": True}), 200
+    except sqlite3.IntegrityError as exc:
+        db.rollback()
+        if "UNIQUE constraint failed: users.username" in str(exc):
+            return jsonify({"error": "Username already exists"}), 409
+        raise
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+@app.route("/api/admin/users/<user_id>/password", methods=["POST"])
+@admin_required
+def admin_reset_password(user_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid input"}), 400
+    password = data.get("password")
+    if not isinstance(password, str) or not password:
+        return jsonify({"error": "Password required"}), 400
+    if not 8 <= len(password) <= 256:
+        logger.error("Invalid password - bad length")
+        return jsonify({"error": "Invalid password length"}), 400
+    password_hash = generate_password_hash(data["password"])
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""UPDATE users
+        SET password_hash = :password_hash,
+            session_version = session_version + 1
+        WHERE id = :id
+        """, {"id": user_id, "password_hash": password_hash})
+        if cur.rowcount == 0:
+            db.rollback()
+            return jsonify({"error": "User not found"}), 404
+        db.commit()
+        logger.info(
+            "Password reset | admin=%s target=%s",
+            g.user["id"], user_id
+        )
+        return jsonify({"success": True}), 200
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+@app.route("/api/admin/users/<user_id>/revoke", methods=["POST"])
+@admin_required
+def admin_revoke_sessions(user_id):
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""UPDATE users
+            SET session_version = session_version + 1
+            WHERE id = :id
+            """, {"id": user_id})
+        if cur.rowcount == 0:
+            db.rollback()
+            return jsonify({"error": "Deletion already pending or user gone"}), 409
+        db.commit()
+        logger.info(
+            "Session invalidated | admin=%s target=%s",
+            g.user["id"], user_id
+        )
+        return jsonify({"success": True}), 200
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+@app.route("/api/admin/users/<user_id>", methods=["DELETE"])
+@admin_required
+def admin_delete_user(user_id):
+    if user_id == g.user["id"]:
+        return jsonify({"error": "What the fuck are you doing?"}), 403
+    user = find_user_by_id(user_id)
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""UPDATE users
+                SET is_active = 0, deletion_pending = 1,
+                    session_version = session_version + 1
+                WHERE id = :id AND deletion_pending = 0
+                """, {"id": user_id})
+        if not cur.rowcount:
+            db.rollback()
+            return jsonify({"error": "Deletion already pending or user gone"}), 409
+        db.commit()
+        start_deletion_job(user_id, g.user["id"])
+        logger.info(
+            "User and data deletion started. | admin=%s target=%s",
+            g.user["id"], user_id
+        )
+        return jsonify({"success": True, "status": "pending"}), 202
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+@app.route("/api/admin/users/<user_id>/deletion", methods=["GET"])
+@admin_required
+def admin_deletion_status(user_id):
+    with _deletion_lock:
+        prog = DELETION_PROGRESS.get(user_id)
+        if prog is None:
+            return jsonify({"error": "Deletion job not found"}), 404
+        result = dict(prog)
+    return jsonify(result)
+
+@app.route("/api/admin/stats", methods=["GET"])
+@admin_required
+def admin_stats():
+    db=load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""
+            SELECT
+                COUNT(*) AS total_users,
+                COALESCE(SUM(is_active), 0) AS active_users,
+                COALESCE(SUM(is_admin), 0) AS admin_users,
+                COALESCE(SUM(deletion_pending), 0) AS pending_deletions
+            FROM users
+        """)
+        stats = dict(cur.fetchone())
+        cur.execute("""
+            SELECT
+                COUNT(*) AS total_files,
+                COALESCE(SUM(size_bytes), 0) AS total_bytes
+            FROM files
+        """)
+        stats.update(dict(cur.fetchone()))
+        cur.execute("""
+            SELECT COUNT(*) AS total_chunks FROM chunks
+        """)
+        stats.update(dict(cur.fetchone()))
+        return jsonify(stats)
+    finally:
+        db.close()
+
+init_db()
 
 if __name__ == "__main__":
-    init_db()
-    app.run(debug=True, port=5000, threaded=True)
+    resume_pending_deletions()
+    app.run(port=5000, threaded=True, use_reloader=False)

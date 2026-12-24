@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Nimbus — Cloud Storage</title>
+<title>HardenedNimbus — Cloud Storage</title>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
 <style>
   /* =========================================================
@@ -678,6 +678,35 @@
   .toast.error{ border-color: rgba(239,68,68,0.4); color:#fca5a5; }
   .toast.success{ border-color: rgba(34,197,94,0.4); color:#86efac; }
   @keyframes toast-in{ from{ opacity:0; transform: translateY(8px);} to{opacity:1; transform:translateY(0);} }
+
+  .main,.search-wrap{min-width:0}
+  .sidebar{overflow-y:auto}
+  details.profile{display:block;position:relative;flex:none}
+  .profile summary{display:flex;align-items:center;gap:10px;list-style:none;cursor:pointer;border-radius:12px}
+  .profile summary::-webkit-details-marker{display:none}
+  .profile-meta{text-align:right}
+  .profile-meta span{display:block;max-width:145px;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+  .account-panel{position:absolute;top:calc(100% + 10px);right:0;z-index:80;background:var(--card);border:1px solid #364766;box-shadow:0 12px 40px #0006;width:min(245px,85vw);padding:16px;border-radius:14px;font-size:14px;overflow-wrap:anywhere}
+  .account-panel div{color:#b4c3db;font-size:12px;margin:4px 0 14px}
+  #logoutButton{width:100%;padding:12px;border-radius:9px;background:#ffffff0b;color:#ffb6ba;font-weight:600}
+  #logoutButton:hover{background:#ef444422}
+  @media(max-width:850px){
+    .app{display:flex;flex-direction:column;height:100dvh}
+    .sidebar{flex:none;flex-direction:row;padding:8px;overflow-x:auto;border-bottom:1px solid var(--border)}
+    .sidebar .brand,.sidebar .nav-section-label,.sidebar .storage-widget,.nav-item .count-pill{display:none}
+    .nav-item{flex:none;white-space:nowrap;font-size:13px;gap:5px;padding:12px 9px}
+    .main{flex:1;min-height:0;width:100%}
+    .topbar{padding:10px 12px;gap:10px}
+    .profile-meta,.topbar .subtitle{display:none}
+    .profile-avatar{width:42px;height:42px}
+    .topbar h1{font-size:16px}
+    .search-bar{font-size:16px;padding-right:10px}
+    .content{padding:16px 12px 120px}
+    .toolbar-row,.toolbar-actions,.bulk-bar{flex-wrap:wrap;gap:6px}
+    .bulk-bar,.upload-panel{max-width:100vw}
+    .grid{grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px}
+    .fab{bottom:18px;right:18px}
+  }
 </style>
 </head>
 <body>
@@ -689,7 +718,7 @@
     <div class="brand">
       <div class="brand-icon"><i class="fa-solid fa-cloud"></i></div>
       <div>
-        <div class="brand-name">Nimbus</div>
+        <div class="brand-name">HardenedNimbus</div>
         <div class="brand-sub">Powered by Discord CDN</div>
       </div>
     </div>
@@ -754,13 +783,23 @@
         <input type="text" class="search-bar" id="searchInput" placeholder="Search by filename or year (e.g. 2023)…" />
       </div>
 
-      <div class="profile">
-        <div class="profile-meta" style="text-align:right;">
-          <div class="name">You</div>
-          <div class="role">Free plan</div>
+      <details class="profile" id="account">
+        <summary aria-label="Account options">
+          <span class="profile-meta">
+            <span class="name">{{ g.user.username }}</span>
+            <span class="role">{{ 'Administrator' if g.user.is_admin else 'Member' }}</span>
+          </span>
+          <span class="profile-avatar">{{ g.user.username[:1]|upper }}</span>
+        </summary>
+        <div class="account-panel">
+          <strong>{{ g.user.username }}</strong>
+          <div>{{ 'Administrator' if g.user.is_admin else 'Member' }}</div>
+          {% if g.user.is_admin %}
+          <a style="display:block;text-align:center;padding:12px;background:#243c65;color:#cde2ff;border-radius:9px;margin-bottom:8px;font-weight:600" href="{{ url_for('admin_page') }}">Admin panel</a>
+          {% endif %}
+          <button type="button" id="logoutButton">Sign out</button>
         </div>
-        <div class="profile-avatar">Y</div>
-      </div>
+      </details>
     </div>
 
     <div class="content">
@@ -925,6 +964,45 @@ const lightboxNext       = document.getElementById('lightboxNext');
 /* =============================================================
    INIT
    ============================================================= */
+function goToLogin() {
+  document.body.style.visibility = 'hidden';
+  location.replace('/login');
+}
+async function apiFetch(url, options) {
+  const response = await fetch(url, options);
+  if (response.status === 401) {
+    goToLogin();
+    throw new Error('Session expired');
+  }
+  return response;
+}
+const account = document.getElementById('account');
+document.addEventListener('click', e => {
+  if (!account.contains(e.target)) account.open = false;
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && account.open) {
+    account.open = false;
+    account.querySelector('summary').focus();
+  }
+});
+document.getElementById('logoutButton').onclick = async function () {
+  this.disabled = true;
+  try {
+    const res = await fetch('/api/logout', {method:'POST', credentials:'same-origin'});
+    if (res.status === 401 || (res.ok && (await res.json()).success === true)) {
+      goToLogin();
+      return;
+    }
+    throw new Error();
+  } catch {
+    this.disabled = false;
+    showToast('Sign-out failed. Please try again.', 'error');
+  }
+};
+window.addEventListener('pageshow', event => {
+  if (event.persisted) location.reload();
+});
 document.addEventListener('DOMContentLoaded', refreshAll);
 
 async function refreshAll() {
@@ -934,7 +1012,7 @@ async function refreshAll() {
 
 async function fetchFiles() {
   try {
-    const res = await fetch('/api/files');
+    const res = await apiFetch('/api/files');
     files = await res.json();
     updateStorageMeter();
   } catch (err) {
@@ -944,7 +1022,7 @@ async function fetchFiles() {
 
 async function fetchFolders() {
   try {
-    const res = await fetch('/api/folders');
+    const res = await apiFetch('/api/folders');
     allFolders = await res.json();
   } catch (err) {
     // Soft fail — folder tree still works from files' own folder_path values.
@@ -1373,7 +1451,7 @@ async function deleteFolder(path, itemCount) {
 
   showDeleteStatus(`Deleting folder "${name}"…`);
   try {
-    const res = await fetch('/api/folders/delete', {
+    const res = await apiFetch('/api/folders/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path }),
@@ -1647,7 +1725,7 @@ bulkDeleteBtn.addEventListener('click', async () => {
 
   showDeleteStatus(`Deleting ${ids.length} file${ids.length === 1 ? '' : 's'}…`);
   try {
-    const res = await fetch('/api/files/bulk-delete', {
+    const res = await apiFetch('/api/files/bulk-delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
@@ -1673,7 +1751,7 @@ bulkDownloadBtn.addEventListener('click', async () => {
   if (!ids.length) return;
 
   try {
-    const res = await fetch('/api/files/bulk-download', {
+    const res = await apiFetch('/api/files/bulk-download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
@@ -1749,7 +1827,7 @@ newFolderBtn.addEventListener('click', async () => {
   const path = currentFolderPath ? `${currentFolderPath}/${name.trim()}` : name.trim();
 
   try {
-    const res = await fetch('/api/folders', {
+    const res = await apiFetch('/api/folders', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path }),
@@ -1927,12 +2005,15 @@ async function performUpload(file, source, folderContext, card) {
     formData.append('file', file);
     formData.append('relative_path', targetRelativePath(file, folderContext));
     formData.append('source', source);
+    formData.append('last_modified', file.lastModified);
 
     if (isVideo(file.name)) {
         card.status.textContent = 'Generating thumbnail…';
 
         try {
             const thumbnail = await generateVideoThumbnail(file);
+
+            console.log('Generated video thumbnail:', thumbnail);
 
             if (thumbnail) {
                 formData.append('thumbnail', thumbnail, 'thumbnail.webp');
@@ -1970,6 +2051,7 @@ async function performUpload(file, source, folderContext, card) {
     };
 
     xhr.onload = async () => {
+      if (xhr.status === 401) { goToLogin(); resolve(); return; }
       if (xhr.status === 202) {
         let body = {};
         try { body = JSON.parse(xhr.responseText); } catch { /* ignore */ }
@@ -2014,7 +2096,7 @@ async function pollUploadStatus(uploadId, card, file) {
   while (true) {
     let prog;
     try {
-      const res = await fetch(`/api/upload/status/${uploadId}`);
+      const res = await apiFetch(`/api/upload/status/${uploadId}`);
       prog = await res.json();
     } catch (err) {
       await sleep(700);
@@ -2088,7 +2170,7 @@ async function deleteFile(id) {
 
   showDeleteStatus(`Deleting "${record.filename}"…`);
   try {
-    const res = await fetch(`/api/files/${id}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/files/${id}`, { method: 'DELETE' });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.error || 'Delete failed');

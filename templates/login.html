@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — HardenedNimbus</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#e5e9f0;background:radial-gradient(ellipse at 50% 20%,#17284b 0,transparent 58%),#0b1220;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:24px 16px;color-scheme:dark}
+main{width:min(100%,416px);min-width:0}
+header{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:26px;font-weight:700;font-size:21px;letter-spacing:-.4px}
+.logo{display:grid;place-items:center;width:42px;height:42px;border-radius:13px;background:linear-gradient(135deg,#3b82f6,#6366f1);box-shadow:0 6px 22px #3b82f642}
+form{padding:clamp(22px,6vw,36px);background:#111827;border:1px solid #293754;border-radius:18px;box-shadow:0 16px 70px #03081666}
+h1{font-size:26px;letter-spacing:-.6px;margin:0 0 22px}
+label{display:block;font-size:14px;font-weight:550;margin:16px 0 7px}
+input,button{font:inherit;color:inherit}
+input:not([type=checkbox]){width:100%;font-size:16px;background:#0b1220;border:1px solid #374761;border-radius:10px;padding:12px 14px}
+input:focus-visible,button:focus-visible{outline:2px solid #79aaff;outline-offset:2px}
+button{cursor:pointer;border:none;background:none}
+.field{position:relative}
+#password{padding-right:52px}
+#toggle{position:absolute;right:3px;top:3px;bottom:3px;width:44px;color:#acbad2;display:grid;place-items:center;border-radius:8px}
+#toggle:hover{color:white}
+#toggle[aria-pressed=false] .slash{display:none}
+.remember{display:flex;align-items:center;gap:9px;font-weight:400;color:#c0cbe0;cursor:pointer;margin:20px 0 24px}
+input[type=checkbox]{width:17px;height:17px;margin:0;accent-color:#416ce5}
+#submit{background:linear-gradient(115deg,#2563da,#5546d9);width:100%;border-radius:10px;font-weight:650;color:white;min-height:48px}
+#submit:hover{filter:brightness(1.1)}
+#submit:disabled{opacity:.75;cursor:progress}
+#submit:disabled:before{content:"";display:inline-block;width:12px;height:12px;vertical-align:-2px;border:2px solid #ffffff66;border-top-color:white;border-radius:50%;margin-right:9px;animation:spin .85s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){ #submit:disabled:before{animation:none}}
+#error:not(:empty),noscript{display:block;color:#ffb4bc;font-size:14px;margin:0 0 18px}
+</style>
+</head>
+<body>
+<main>
+<header><span class="logo"><svg width="26" viewBox="0 0 32 24" fill="white" aria-hidden="true"><path d="M8 22a7 7 0 0 1-1-14 9 9 0 0 1 17.4 1A6.5 6.5 0 1 1 25 22Z"/></svg></span>HardenedNimbus</header>
+<form id="login" action="/api/login" method="post">
+<h1>Sign in</h1>
+<label for="username">Username</label>
+<input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+<label for="password">Password</label>
+<div class="field">
+<input type="password" id="password" name="password" autocomplete="current-password" required>
+<button id="toggle" type="button" aria-label="Show password" aria-pressed="false">
+<svg width="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M3 3L21 21"/></svg>
+</button>
+</div>
+<label class="remember"><input id="remember" type="checkbox" name="remember_me">Remember me on this device</label>
+<div role="alert" id="error"></div>
+<noscript>Enable JavaScript to sign in.</noscript>
+<button type="submit" id="submit" disabled>Sign in</button>
+</form>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const password = byId('password'), toggle = byId('toggle'), submitButton = byId('submit');
+toggle.onclick = () => {
+    const visible = password.type === 'password';
+    password.type = visible ? 'text' : 'password';
+    toggle.setAttribute('aria-pressed', String(visible));
+};
+byId('login').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (submitButton.disabled) return;
+    const error = byId('error');
+    error.textContent = '';
+    submitButton.disabled = true;
+    submitButton.textContent = 'Signing in…';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+        const response = await fetch('/api/login', {
+            method:'POST', credentials:'same-origin', signal:controller.signal,
+            headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({
+                username:byId('username').value.trim(),
+                password:password.value,
+                remember_me:byId('remember').checked
+            })
+        });
+        if (response.ok && (await response.json()).success === true) {
+            password.value = '';
+            location.replace('/');
+            return;
+        }
+        if ([400,401,403].includes(response.status)) {
+            error.textContent = 'Invalid username or password.';
+            password.select();
+        } else if (response.status === 429) {
+            error.textContent = 'Too many attempts. Please wait before trying again.';
+        } else {
+            error.textContent = 'Sign-in failed. Please try again later.';
+        }
+    } catch {
+        error.textContent = 'Could not complete sign-in. Check your connection and try again.';
+    } finally {
+        clearTimeout(timer);
+        submitButton.disabled = false;
+        submitButton.textContent = 'Sign in';
+    }
+});
+submitButton.disabled = false;
+</script>
+</body>
+</html>
