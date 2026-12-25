@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<meta name="csrf-token" content="{{ csrf_token() }}">
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>HardenedNimbus — Cloud Storage</title>
@@ -747,12 +748,13 @@
     <div class="storage-widget" id="storageWidget">
       <div class="storage-widget-header">
         <div class="storage-widget-title"><i class="fa-solid fa-chart-pie"></i> Cloud Storage</div>
-        <div class="storage-widget-badge">Unlimited</div>
+        <div class="storage-widget-badge">…</div>
       </div>
       <div class="storage-widget-total-row">
         <div class="storage-widget-total" id="storageTotalBytes">0 Bytes</div>
         <div class="storage-widget-chunks" id="storageTotalChunks">0 Chunks</div>
       </div>
+      <div id="quotaDetails" style="font-size:12px;color:#b8c5da;line-height:1.6">Checking quota…</div>
       <div class="storage-widget-bar">
         <div class="segment images" id="segImages"></div>
         <div class="segment videos" id="segVideos"></div>
@@ -794,6 +796,7 @@
         <div class="account-panel">
           <strong>{{ g.user.username }}</strong>
           <div>{{ 'Administrator' if g.user.is_admin else 'Member' }}</div>
+          <div id="quotaMobile" style="line-height:1.6">Checking quota…</div>
           {% if g.user.is_admin %}
           <a style="display:block;text-align:center;padding:12px;background:#243c65;color:#cde2ff;border-radius:9px;margin-bottom:8px;font-weight:600" href="{{ url_for('admin_page') }}">Admin panel</a>
           {% endif %}
@@ -968,7 +971,13 @@ function goToLogin() {
   document.body.style.visibility = 'hidden';
   location.replace('/login');
 }
-async function apiFetch(url, options) {
+const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
+async function apiFetch(url, options = {}) {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes((options.method || 'GET').toUpperCase())) {
+    const headers = new Headers(options.headers);
+    headers.set('X-CSRFToken', csrfToken);
+    options = {...options, headers, mode:'same-origin'};
+  }
   const response = await fetch(url, options);
   if (response.status === 401) {
     goToLogin();
@@ -989,8 +998,14 @@ document.addEventListener('keydown', e => {
 document.getElementById('logoutButton').onclick = async function () {
   this.disabled = true;
   try {
-    const res = await fetch('/api/logout', {method:'POST', credentials:'same-origin'});
-    if (res.status === 401 || (res.ok && (await res.json()).success === true)) {
+    const res = await apiFetch('/api/logout', {method:'POST', credentials:'same-origin'});
+    const result = await res.json().catch(() => null);
+    if (result?.code === 'csrf_failed') {
+      this.disabled = false;
+      showToast('Your session changed. Refresh the page and try again.', 'error');
+      return;
+    }
+    if (res.ok && result?.success === true) {
       goToLogin();
       return;
     }
@@ -1005,7 +1020,64 @@ window.addEventListener('pageshow', event => {
 });
 document.addEventListener('DOMContentLoaded', refreshAll);
 
+let quotaRevision = 0;
+function quotaBytes(n) {
+  let i = 0;
+  while (n >= 1024 && i < 6) { n /= 1024; i++; }
+  return n.toLocaleString(undefined,{maximumFractionDigits:2}) + ' ' +
+    ['B','KiB','MiB','GiB','TiB','PiB','EiB'][i];
+}
+async function refreshQuota() {
+  const revision = ++quotaRevision;
+  const badge = document.querySelector('.storage-widget-badge');
+  const box = document.getElementById('quotaDetails');
+  const mobile = document.getElementById('quotaMobile');
+  try {
+    const response = await apiFetch('/api/storage', {cache:'no-store'});
+    if (!response.ok) throw Error();
+    const {used_bytes:used, reserved_bytes:reserved, quota_bytes:limit,
+           available_bytes:free, unlimited} = await response.json();
+    if (revision !== quotaRevision) return;
+    const ratio = unlimited ? 0 : limit === 0 ? 1 : (used + reserved) / limit;
+    const color = ratio >= .95 ? '#ff858b' : ratio >= .8 ? '#facc58' : '#60a5fa';
+    badge.style.cssText = 'background:#111827;color:'+color+';border-color:'+color;
+    badge.textContent = unlimited ? 'Unlimited' : limit === 0 ? 'Blocked' :
+      ratio > 1 ? 'Over limit' : Math.floor(ratio * 100)+'%';
+    const details = unlimited ? 'Unlimited storage' : limit === 0 ? 'Uploads disabled' :
+      quotaBytes(free)+' free of '+quotaBytes(limit);
+    const pending = reserved ? ' · '+quotaBytes(reserved)+' reserved' : '';
+    mobile.textContent = quotaBytes(used)+' used · '+details+pending;
+    box.replaceChildren();
+    if (!unlimited && limit > 0) {
+      const track = document.createElement('div');
+      track.style.cssText='display:flex;height:8px;overflow:hidden;border-radius:6px;background:#35445d;margin-bottom:7px';
+      track.setAttribute('aria-hidden','true');
+      for (const [amount,fill] of [[used,color],[reserved,'#bc9aff']]) {
+        const part = document.createElement('span');
+        part.style.background = fill;
+        part.style.width = (100 * amount / Math.max(limit,used+reserved))+'%';
+        track.append(part);
+      }
+      box.append(track);
+    }
+    box.append(details);
+    if(reserved){
+      const label=document.createElement('div');
+      label.style.color='#c9adff';
+      label.textContent=quotaBytes(reserved)+' reserved for uploads';
+      box.append(label);
+    }
+  } catch {
+    if (revision !== quotaRevision) return;
+    badge.textContent='—';
+    mobile.textContent=box.textContent='Quota unavailable';
+  }
+}
+window.addEventListener('focus', refreshQuota);
+account.addEventListener('toggle',()=>{ if(account.open) refreshQuota(); });
+
 async function refreshAll() {
+  refreshQuota();
   await Promise.all([fetchFiles(), fetchFolders()]);
   render();
 }
@@ -1068,7 +1140,7 @@ function formatBytes(bytes) {
   if (!bytes && bytes !== 0) return '';
   if (bytes < 1024) return `${bytes} Bytes`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return quotaBytes(bytes);
 }
 
 function escapeHtml(str) {
@@ -2029,6 +2101,7 @@ async function performUpload(file, source, folderContext, card) {
         const xhr = new XMLHttpRequest();
 
     xhr.open('POST', '/api/upload', true);
+    xhr.setRequestHeader('X-CSRFToken', csrfToken);
 
     let lastLoaded = 0, lastTime = performance.now(), speedBps = 0;
 
@@ -2058,7 +2131,9 @@ async function performUpload(file, source, folderContext, card) {
         card.fill.style.width = '50%';
         card.pct.textContent = '50%';
         card.status.textContent = 'Sending to Discord…';
+        refreshQuota();
         await pollUploadStatus(body.upload_id, card, file);
+        refreshQuota();
       } else {
         markCardError(card, 'Upload failed — ' + safeErrorMessage(xhr.responseText), file);
       }
@@ -2150,6 +2225,13 @@ async function pollUploadStatus(uploadId, card, file) {
 function safeErrorMessage(responseText) {
   try {
     const parsed = JSON.parse(responseText);
+    if (parsed.code === 'csrf_failed') return 'Your session changed. Refresh the page and try again.';
+    if (parsed.error === 'Storage quota exceeded') {
+      refreshQuota();
+      if(parsed.quota_bytes===0) return 'Uploads are disabled for this account.';
+      return 'Storage quota exceeded. '+quotaBytes(parsed.available_bytes)+' available.' +
+        (parsed.reserved_bytes ? ' '+quotaBytes(parsed.reserved_bytes)+' reserved by other uploads.' : '');
+    }
     return parsed.error || 'Unknown error';
   } catch {
     return 'Unknown error';

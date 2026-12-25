@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!requirements-docker.txt
+!app.py
+!templates/
+!templates/index.html
+!templates/login.html
+!templates/admin.html

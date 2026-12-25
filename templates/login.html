@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head>
+<meta name="csrf-token" content="{{ csrf_token() }}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in — HardenedNimbus</title>
@@ -73,14 +74,22 @@ byId('login').addEventListener('submit', async event => {
     try {
         const response = await fetch('/api/login', {
             method:'POST', credentials:'same-origin', signal:controller.signal,
-            headers:{'Content-Type':'application/json'},
+            headers:{
+                'Content-Type':'application/json',
+                'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').content
+            },
             body: JSON.stringify({
                 username:byId('username').value.trim(),
                 password:password.value,
                 remember_me:byId('remember').checked
             })
         });
-        if (response.ok && (await response.json()).success === true) {
+        const result = await response.json().catch(() => null);
+        if (result?.code === 'csrf_failed') {
+            error.textContent = 'Your session changed. Refresh this page before signing in.';
+            return;
+        }
+        if (response.ok && result?.success === true) {
             password.value = '';
             location.replace('/');
             return;
@@ -89,7 +98,10 @@ byId('login').addEventListener('submit', async event => {
             error.textContent = 'Invalid username or password.';
             password.select();
         } else if (response.status === 429) {
-            error.textContent = 'Too many attempts. Please wait before trying again.';
+            const wait = Number(response.headers.get('Retry-After') || result?.retry_after);
+            error.textContent = Number.isFinite(wait) && wait > 0
+                ? `Too many attempts. Try again in ${Math.ceil(wait)} seconds.`
+                : 'Too many attempts. Please wait before trying again.';
         } else {
             error.textContent = 'Sign-in failed. Please try again later.';
         }

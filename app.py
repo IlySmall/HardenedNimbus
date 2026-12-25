@@ -57,13 +57,15 @@ import logging
 from logging.handlers import RotatingFileHandler
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
-from itsdangerous import exc
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask import Flask, request, jsonify, render_template, Response, send_file, session, g, redirect, url_for, abort
 from werkzeug.utils import secure_filename
+from flask_wtf.csrf import CSRFProtect, CSRFError
 from functools import wraps
 import requests
 import secrets
+import hmac
+import ipaddress
 
 try:
     from PIL import Image, ImageOps
@@ -71,12 +73,18 @@ try:
 except ImportError:  # Pillow is required, but fail soft so the server still boots
     Image = None
     TAGS = {}
+    ImageOps = None
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 from dotenv import load_dotenv
 load_dotenv()
-APP_ROOT = os.path.dirname(os.path.abspath(__file__))
+APP_ROOT = os.getenv("NIMBUS_DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
+LOGIN_WINDOW = int(os.getenv("NIMBUS_LOGIN_WINDOW_SECONDS", "300"))
+LOGIN_USER_LIMIT = int(os.getenv("NIMBUS_LOGIN_USER_LIMIT", "5"))
+LOGIN_IP_LIMIT = int(os.getenv("NIMBUS_LOGIN_IP_LIMIT", "20"))
+if min(LOGIN_WINDOW, LOGIN_USER_LIMIT, LOGIN_IP_LIMIT) <= 0:
+    raise ValueError("Login window and limits must be positive")
 NIMBUS_DATABASE_PATH = os.getenv("NIMBUS_DATABASE_PATH") or os.path.join(APP_ROOT, "nimbus.db")
 TEMP_STORAGE = os.path.join(APP_ROOT, "temp_storage")
 LOG_DIR = os.path.join(APP_ROOT, "logs")
@@ -179,6 +187,10 @@ os.makedirs(TEMP_STORAGE, exist_ok=True)
 app = Flask(__name__)
 
 app.config["SECRET_KEY"] = os.environ["NIMBUS_SECRET_KEY"]
+app.config["WTF_CSRF_TIME_LIMIT"] = None # necessary for long uploads
+
+app.config["SESSION_COOKIE_SECURE"] = os.getenv("NIMBUS_HTTPS", "0") == "1"
+csrf = CSRFProtect(app)
 
 # ---------------------------------------------------------------------------
 # In-memory live upload progress
@@ -275,12 +287,47 @@ def delete_thumbnail(file_id):
         )
 
 # ---------------------------------------------------------------------------
+# Storage quota helpers
+# ---------------------------------------------------------------------------
+
+def get_storage_usage(user_id):
+    db = load_db_sql()
+    try:
+        cur = db.cursor()
+        cur.execute("""SELECT COALESCE(SUM(size_bytes), 0) AS used_bytes
+            FROM files
+            WHERE owner_id = :id
+        """, {"id": user_id})
+        return cur.fetchone()[0]
+    finally:
+        db.close()
+
+def get_reserved_storage(user_id):
+    """Caller must hold _progress_lock."""
+    return sum(
+        prog["total_bytes"]
+        for prog in UPLOAD_PROGRESS.values()
+        if prog["owner_id"] == user_id
+        and prog["status"] == "in_progress"
+        and not prog.get("storage_committed", False)
+    )
+
+# ---------------------------------------------------------------------------
 # sqlite database helpers
 # ---------------------------------------------------------------------------
 def init_db():
     db = load_db_sql()
     cur = db.cursor()
     cur.execute("PRAGMA journal_mode = WAL")
+    cur.execute("""CREATE TABLE IF NOT EXISTS login_attempts(
+        id TEXT PRIMARY KEY NOT NULL,
+        account_key BLOB NOT NULL,
+        ip_key BLOB NOT NULL,
+        attempted REAL NOT NULL
+    )""")
+    cur.execute("CREATE INDEX IF NOT EXISTS login_time ON login_attempts(attempted)")
+    cur.execute("CREATE INDEX IF NOT EXISTS login_account ON login_attempts(account_key, attempted)")
+    cur.execute("CREATE INDEX IF NOT EXISTS login_ip ON login_attempts(ip_key, attempted)")
     cur.execute("""CREATE TABLE IF NOT EXISTS files(
     id TEXT PRIMARY KEY NOT NULL,
     filename TEXT NOT NULL,
@@ -984,7 +1031,9 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
             "source": source,  # which tab this was uploaded from: gallery / folders / all
             "encryption_version": 1,
         }
-        add_file_record(record)
+        with _progress_lock:
+            add_file_record(record)
+            UPLOAD_PROGRESS[upload_id]["storage_committed"] = True
 
         mime_type = mimetypes.guess_type(original_name)[0]
         if mime_type and mime_type.startswith("image/"):
@@ -1262,6 +1311,35 @@ def upload_file():
                 logger.warning("Could not remove rejected upload %s", upload_id)
             return jsonify({"error": "Account unavailable"}), 403
 
+        quota = user["quota_bytes"]
+
+        if quota is not None:
+            used_bytes = get_storage_usage(user["id"])
+            reserved_bytes = get_reserved_storage(user["id"])
+            available_bytes = max(0, quota - used_bytes - reserved_bytes)
+
+            if quota == 0 or used_bytes + reserved_bytes + total_size > quota:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    logger.warning(
+                        "Failed to clean up rejected upload | upload=%s",
+                        upload_id
+                    )
+
+                logger.info(
+                    "Upload rejected | user=%s size=%d available=%d",
+                    user["id"], total_size, available_bytes
+                )
+
+                return jsonify({
+                    "error": "Storage quota exceeded",
+                    "quota_bytes": quota,
+                    "used_bytes": used_bytes,
+                    "reserved_bytes": reserved_bytes,
+                    "available_bytes": available_bytes
+                }), 413
+
         UPLOAD_PROGRESS[upload_id] = {
             "owner_id": user["id"],
             "status": "in_progress",
@@ -1272,6 +1350,7 @@ def upload_file():
             "error": None,
             "note": None,
             "record": None,
+            "storage_committed": False,
         }
 
     _purge_old_progress()
@@ -1302,6 +1381,7 @@ def upload_status(upload_id):
             result["record"].pop("chunks", None)
             result["record"].pop("owner_id", None)
         result.pop("owner_id", None)
+        result.pop("storage_committed", None)
     return jsonify(result)
 
 
@@ -1499,7 +1579,7 @@ def thumbnail_file(file_id):
     return response
 
 # ---------------------------------------------------------------------------
-# Routes — API: folders
+# Routes — API: folders and storage quota
 # ---------------------------------------------------------------------------
 
 @app.route("/api/folders", methods=["GET"])
@@ -1587,6 +1667,27 @@ def delete_folder_route():
         "folder_removed": not failed_ids,
     })
 
+@app.route("/api/storage", methods=["GET"])
+def storage_usage():
+    user_id = g.user["id"]
+    quota = g.user["quota_bytes"]
+
+    with _progress_lock:
+        used = get_storage_usage(user_id)
+        reserved = get_reserved_storage(user_id)
+
+    available = None if quota is None else max(0, quota - used - reserved)
+
+    response = jsonify({
+        "used_bytes": used,
+        "reserved_bytes": reserved,
+        "quota_bytes": quota,
+        "available_bytes": available,
+        "unlimited": quota is None
+    })
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
 # ---------------------------------------------------------------------------
 # Routes — auth
 # ---------------------------------------------------------------------------
@@ -1595,16 +1696,61 @@ def delete_folder_route():
 def login_page():
     return render_template("login.html")
 
+def reserve_login_attempt(username, address):
+    """Count in-flight attempts before hashing. Never hold the write lock during hashing."""
+    secret = app.secret_key.encode()
+    account = hmac.digest(secret, b"user:" + username.strip().casefold().encode(), "sha256")
+    ip = hmac.digest(secret, b"ip:" + address.encode(), "sha256")
+    db = load_db_sql()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        db.execute("DELETE FROM login_attempts WHERE attempted <= ?", (now - LOGIN_WINDOW,))
+        retry = 0
+        for column, key, limit in (("account_key", account, LOGIN_USER_LIMIT),
+                                   ("ip_key", ip, LOGIN_IP_LIMIT)):
+            # The Nth newest entry determines when another slot opens.
+            row = db.execute(
+                f"SELECT attempted FROM login_attempts WHERE {column} = ? "
+                "ORDER BY attempted DESC LIMIT 1 OFFSET ?", (key, limit - 1)
+            ).fetchone()
+            if row:
+                retry = max(retry, 1, math.ceil(row[0] + LOGIN_WINDOW - now))
+        if retry:
+            db.commit()
+            return None, retry
+        attempt = uuid.uuid4().hex
+        db.execute("INSERT INTO login_attempts(id, account_key, ip_key, attempted) "
+                   "VALUES (?, ?, ?, ?)", (attempt, account, ip, now))
+        db.commit()
+        return attempt, 0
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 @app.route("/api/login", methods=["POST"])
 def login():
     data = request.get_json(silent=True)
     if isinstance(data, dict):
         if isinstance(data.get("password"), str) and isinstance(data.get("username"), str):
-            user = verify_credentials(data.get("username"), data.get("password"))
+            username, password = data["username"], data["password"]
+            if len(username.strip()) > 32 or len(password) > 256:
+                return jsonify({"error": "Invalid username or password"}), 401
+            attempt, retry = reserve_login_attempt(username, request.remote_addr or "unknown")
+            if retry:
+                return jsonify(error="Too many login attempts", retry_after=retry), 429, {
+                    "Retry-After": str(retry), "Cache-Control": "no-store"
+                }
+            user = verify_credentials(username, password)
             if user is not None:
                 db = load_db_sql()
                 try:
                     cur = db.cursor()
+                    # Release only this successful attempt, preserving unrelated failures.
+                    cur.execute("DELETE FROM login_attempts WHERE id = ?", (attempt,))
                     cur.execute("""UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = :id""",
                                 {"id": user["id"]})
                     db.commit()
@@ -1658,7 +1804,12 @@ def require_authentication():
     g.user = user
     return None
 
-
+@app.errorhandler(CSRFError)
+def handle_csrf_error(error):
+    return jsonify({
+        "error": "CSRF validation failed",
+        "code": "csrf_failed"
+    }), 400
 
 # ---------------------------------------------------------------------------
 # Routes — admin
@@ -1987,5 +2138,14 @@ def admin_stats():
 init_db()
 
 if __name__ == "__main__":
+    from waitress import serve
+    options = {}
+    proxy = os.getenv("NIMBUS_TRUSTED_PROXY", "").strip()
+    if proxy:
+        options.update(trusted_proxy=str(ipaddress.ip_address(proxy)),
+                       trusted_proxy_count=1,
+                       trusted_proxy_headers={"x-forwarded-for", "x-forwarded-proto"})
     resume_pending_deletions()
-    app.run(port=5000, threaded=True, use_reloader=False)
+    serve(app, host=os.getenv("NIMBUS_HOST", "127.0.0.1"), port=5000,
+          threads=8, max_request_body_size=int(os.getenv("NIMBUS_MAX_REQUEST_BYTES", "17179869184")),
+          **options)

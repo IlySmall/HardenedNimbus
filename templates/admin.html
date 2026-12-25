@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head>
+<meta name="csrf-token" content="{{ csrf_token() }}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Administration · HardenedNimbus</title>
@@ -89,7 +90,7 @@ nav{height:62px;font-size:13px}
 }
 </style>
 </head>
-<body>
+<body data-user-id="{{ g.user.id }}">
 <header><nav><a class="identity" href="/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 20a6 6 0 0 1-1-11.9A7 7 0 0 1 18.5 9 5.5 5.5 0 1 1 19 20Z"/></svg>HardenedNimbus</a><a href="/">← My files</a></nav></header>
 <main>
 <div class="row"><div><h1>Administration</h1><p id="who">Signed in as {{ g.user.username }}</p></div><button class="primary" id="create">+ Add user</button></div>
@@ -107,7 +108,7 @@ nav{height:62px;font-size:13px}
 </form></dialog>
 <script>
 'use strict';
-const $=id=>document.getElementById(id), me={{ g.user.id|tojson }};
+const $=id=>document.getElementById(id), me=document.body.dataset.userId;
 const modal=$('modal'), fields=$('fields'), save=$('save');
 let users=[], jobs=new Map(), timer, revision=0, busy=false, action;
 function node(tag,text,cls){
@@ -133,9 +134,13 @@ async function api(path,method='GET',body){
     options.headers={'Content-Type':'application/json'};
     options.body=JSON.stringify(body);
   }
+  if (['POST','PUT','PATCH','DELETE'].includes(method.toUpperCase())) {
+    options.headers = {...options.headers, 'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').content};
+  }
   const r=await fetch('/api/admin/'+path,options);
   if(r.status===401){location.replace('/login');throw Error('Session expired')}
   const data=await r.json().catch(()=>null);
+  if(data?.code==='csrf_failed') throw Error('Your session changed. Refresh the page and try again.');
   if(!r.ok||!data)throw Error(data?.error||'Request failed ('+r.status+')');
   return data;
 }
@@ -249,7 +254,7 @@ function openForm(mode,u={}){
         $('active').checked=u.is_active;
       }
     }
-    fields.insertAdjacentHTML('beforeend','<label for="quota">Storage quota</label><div class="row"><input id="quota" inputmode="numeric" placeholder="Unlimited"><select id="unit" aria-label="Quota unit"><option>GiB</option><option>MiB</option><option>TiB</option><option>Bytes</option></select></div><small>Leave blank for unlimited. Limits are saved but not enforced yet.</small>');
+    fields.insertAdjacentHTML('beforeend','<label for="quota">Storage quota</label><div class="row"><input id="quota" inputmode="numeric" placeholder="Unlimited"><select id="unit" aria-label="Quota unit"><option>GiB</option><option>MiB</option><option>TiB</option><option>Bytes</option></select></div><small>Leave blank for unlimited. Set zero to block uploads.</small>');
     const units={Bytes:1n,MiB:1048576n,GiB:1073741824n,TiB:1099511627776n};
     const original=u.quota_bytes==null?null:BigInt(u.quota_exact??u.quota_bytes);
     if(original!==null){
