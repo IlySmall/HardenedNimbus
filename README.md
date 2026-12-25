@@ -1,5 +1,7 @@
 # ☁️ Nimbus
 
+I will edit this later, a lot is changed from Nimbus.
+
 **A self-hosted cloud storage app that uses a Discord webhook as its storage backend.**
 
 Nimbus gives you a Google Photos/Dropbox-style interface — galleries, nested folders, live previews, multi-select — backed by nothing more exotic than a Flask server and a Discord webhook. Files larger than Discord's attachment cap are split into chunks, uploaded individually, and reassembled byte-for-byte on demand.
