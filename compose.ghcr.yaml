@@ -1,0 +1,35 @@
+services:
+  nimbus:
+    image: "${NIMBUS_IMAGE:?Set NIMBUS_IMAGE in .env}"
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${NIMBUS_BIND:-127.0.0.1}:${NIMBUS_PORT:-5000}:5000"
+    environment:
+      NIMBUS_SECRET_KEY: "${NIMBUS_SECRET_KEY:?Set your Flask secret in .env}"
+      NIMBUS_ENCRYPTION_KEY: "${NIMBUS_ENCRYPTION_KEY:?Set your existing encryption key in .env}"
+      DISCORD_WEBHOOK_URL: "${DISCORD_WEBHOOK_URL:?Set your Discord webhook in .env}"
+      NIMBUS_LOGIN_WINDOW_SECONDS: "${NIMBUS_LOGIN_WINDOW_SECONDS:-300}"
+      NIMBUS_LOGIN_USER_LIMIT: "${NIMBUS_LOGIN_USER_LIMIT:-5}"
+      NIMBUS_LOGIN_IP_LIMIT: "${NIMBUS_LOGIN_IP_LIMIT:-20}"
+      NIMBUS_HTTPS: "${NIMBUS_HTTPS:-0}"
+      NIMBUS_TRUSTED_PROXY: "${NIMBUS_TRUSTED_PROXY:-}"
+      NIMBUS_MAX_REQUEST_BYTES: "${NIMBUS_MAX_REQUEST_BYTES:-17179869184}"
+      NIMBUS_CACHE_SIZE_MB: "${NIMBUS_CACHE_SIZE_MB:-256}"
+      NIMBUS_USER_DELETE_TIMEOUT: "${NIMBUS_USER_DELETE_TIMEOUT:-30}"
+      NIMBUS_THUMBNAIL_SIZE: "${NIMBUS_THUMBNAIL_SIZE:-320}"
+      NIMBUS_THUMBNAIL_QUALITY: "${NIMBUS_THUMBNAIL_QUALITY:-80}"
+      NIMBUS_LOG_LEVEL: "${NIMBUS_LOG_LEVEL:-INFO}"
+      NIMBUS_LOG_SIZE_MB: "${NIMBUS_LOG_SIZE_MB:-10}"
+      NIMBUS_LOG_BACKUPS: "${NIMBUS_LOG_BACKUPS:-5}"
+    volumes:
+      - nimbus-data:/data
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://${NIMBUS_BIND:-127.0.0.1}:5000/login',timeout=4).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  nimbus-data:
