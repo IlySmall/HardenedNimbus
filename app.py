@@ -1694,7 +1694,7 @@ def storage_usage():
 
 @app.route("/login", methods=["GET"])
 def login_page():
-    return render_template("login.html")
+    return render_template("login.html"), 200, {"Cache-Control": "no-store"}
 
 def reserve_login_attempt(username, address):
     """Count in-flight attempts before hashing. Never hold the write lock during hashing."""
@@ -1780,13 +1780,18 @@ def logout():
 @app.before_request
 def require_authentication():
     def reject_authentication():
-        session.clear()
+        # Anonymous sessions hold Flask-WTF's token. Background requests
+        # must not discard it while the user is filling in the login form.
+        if "user_id" in session or "session_version" in session:
+            session.clear()
 
         if request.path.startswith("/api/"):
             return jsonify({"error": "Authentication required"}), 401
 
         return redirect(url_for("login_page"))
 
+    if request.path == "/favicon.ico" and request.endpoint is None:
+        return Response(status=204)
     if request.endpoint in PUBLIC_ENDPOINTS:
         return None
     user_id = session.get("user_id")
@@ -1806,6 +1811,8 @@ def require_authentication():
 
 @app.errorhandler(CSRFError)
 def handle_csrf_error(error):
+    logger.warning("CSRF rejected | endpoint=%s reason=%s secure=%s",
+                   request.endpoint, error.description, request.is_secure)
     return jsonify({
         "error": "CSRF validation failed",
         "code": "csrf_failed"
