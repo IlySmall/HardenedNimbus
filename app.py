@@ -437,6 +437,15 @@ def find_file_record(file_id, owner_id):
         cur.execute("""SELECT chunk_index AS "index", message_id, cdn_url, size_bytes 
         FROM chunks WHERE file_id = :id ORDER BY chunk_index""", {"id": file_id})
         record["chunks"] = [dict(row) for row in cur]
+
+        # Older empty uploads used index 0 for AES-GCM but stored index 1
+        # and the 28-byte wire length. Normalize only that exact legacy shape.
+        if (record["encryption_version"] == 1 and record["size_bytes"] == 0
+                and record["chunk_count"] == 1 and len(record["chunks"]) == 1):
+            chunk = record["chunks"][0]
+            if chunk["index"] == 1 and chunk["size_bytes"] == 28:
+                chunk["index"] = 0
+                chunk["size_bytes"] = 0
         return record
     finally:
         db.close()
@@ -506,15 +515,13 @@ def extract_captured_date(filepath):
 # ---------------------------------------------------------------------------
 
 def is_url_expired(url):
-    parsed = urlparse(url)
-    params = parse_qs(parsed.query)
-    expiry_time = int(params["ex"][0], 16)
+    """Refresh missing or malformed expiry data and URLs within 60 seconds of expiry."""
     try:
-        if expiry_time+60 > time.time():
-            return True
-    except (KeyError, ValueError):
+        params = parse_qs(urlparse(url).query)
+        expiry_time = int(params["ex"][0], 16)
+    except (KeyError, ValueError, TypeError, IndexError):
         return True
-    return False
+    return expiry_time <= time.time() + 60
 
 # ---------------------------------------------------------------------------
 # Encryption
@@ -563,17 +570,18 @@ def cache_get(key):
 
 def cache_put(key, data):
     global _cache_size
-    if len(data)>CACHE_MAX_BYTES:
-        logger.info("Chunk larger than cache capacity - skipping")
+    size = len(data)
+    if CACHE_MAX_BYTES <= 0 or size > CACHE_MAX_BYTES:
         return
     with _cache_lock:
-        if key in _chunk_cache:
-            _chunk_cache[key] = 0
-            _cache_size = len(_chunk_cache)
+        previous = _chunk_cache.pop(key, None)
+        if previous is not None:
+            _cache_size -= len(previous)
+        while _cache_size + size > CACHE_MAX_BYTES:
+            _, evicted = _chunk_cache.popitem(last=False)
+            _cache_size -= len(evicted)
         _chunk_cache[key] = data
-        while _cache_size + len(data) > CACHE_MAX_BYTES:
-            old_key, old_data = _chunk_cache.popitem(last=False)
-            _cache_size -= len(old_data)
+        _cache_size += size
 
 # ---------------------------------------------------------------------------
 # Users
@@ -945,7 +953,8 @@ def download_chunk(chunk, file_id, encryption_version):
             time.sleep(min(2 ** attempt, 10))
             attempt += 1
             continue
-        cache_put(key, data)
+        if data:  # Empty entries would never count against the byte budget.
+            cache_put(key, data)
         return data
 
 def reassemble_file_bytes(record):
@@ -992,7 +1001,8 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
 
             while True:
                 data = f.read(CHUNK_SIZE)
-                if not data:
+                # Emit one authenticated, zero-length chunk for an empty file.
+                if not data and index > 0:
                     break
                 index += 1
                 chunk_name = f"{uuid.uuid4().hex}.bin"
@@ -1008,13 +1018,6 @@ def _process_upload_job(upload_id, temp_path, original_name, relative_path, fold
                     prog = UPLOAD_PROGRESS[upload_id]
                     prog["chunk_index"] = index
                     prog["bytes_uploaded"] = sum(c["size_bytes"] for c in chunks_meta)
-
-        if not chunks_meta:  # empty-file edge case
-            encrypted_data = encrypt_chunk(b"", file_id, index)
-            message_id, cdn_url = push_bytes_to_discord(encrypted_data, f"{uuid.uuid4().hex}.bin", upload_id=upload_id)
-            chunks_meta.append({
-                "index": 1, "message_id": message_id, "cdn_url": cdn_url, "size_bytes": 28
-            })
 
         record = {
             "id": file_id,
@@ -1457,6 +1460,8 @@ def preview_file(file_id):
     content_type = mimetypes.guess_type(record["filename"])[0] or "application/octet-stream"
 
     range_header = request.headers.get("Range")
+    if range_header and total_size == 0:
+        return Response(status=416, headers={"Content-Range": "bytes */0"})
     if not range_header:
         return Response(
             stream_reassembled_file(record),
